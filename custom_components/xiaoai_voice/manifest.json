@@ -1,0 +1,14 @@
+{
+  "domain": "xiaoai_voice",
+  "name": "小爱语音桥",
+  "codeowners": ["@perryhan"],
+  "config_flow": true,
+  "documentation": "https://github.com/perryhan/ha-xiaoai-voice",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/perryhan/ha-xiaoai-voice/issues",
+  "requirements": [
+    "qrcode==8.0"
+  ],
+  "version": "0.4.0"
+}

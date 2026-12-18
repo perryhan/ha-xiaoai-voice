@@ -1,0 +1,407 @@
+"""小米云接口：扫码登录、token 换发、MiNA（小爱）与 MIoT（米家）。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import json
+import os
+import time
+from urllib.parse import quote
+
+import aiohttp
+
+from ..const import ACCOUNT, MINA, MINA_PROFILE, MIOT, UA
+from . import sign as sg
+
+# 测试/代理用：四个基址可以在配置条目里覆盖（默认走真实小米云）
+_BASES = {"account": ACCOUNT, "mina": MINA, "profile": MINA_PROFILE, "miot": MIOT}
+
+
+def set_bases(**kwargs) -> None:
+    """覆盖接口基址，仅供自建代理或离线测试使用。"""
+    for key, value in kwargs.items():
+        if value and key in _BASES:
+            _BASES[key] = str(value).rstrip("/")
+
+
+def _b(key: str) -> str:
+    return _BASES[key]
+
+
+__all__ = [
+    "QRLogin",
+    "MiniSession",
+    "MinaClient",
+    "MiotClient",
+]
+
+
+def _strip(text: str) -> str:
+    """去掉小米接口的 &&&START&&& 前缀。"""
+    text = text.strip()
+    if text.startswith("&&&START&&&"):
+        text = text[len("&&&START&&&") :]
+    return text
+
+
+def _rand_device_id() -> str:
+    return binascii.hexlify(os.urandom(8)).decode().upper()
+
+
+class QRLogin:
+    """扫码登录：申请二维码 + 长轮询等待扫码确认。"""
+
+    def __init__(self, session: aiohttp.ClientSession, sid: str = "micoapi") -> None:
+        self._session = session
+        self._sid = sid
+        self.qr_url: str = ""
+        self.login_url: str = ""
+        self.poll_url: str = ""
+
+    async def request(self) -> dict:
+        url = (
+            f"{_b('account')}/longPolling/loginUrl?sid={self._sid}"
+            "&_locale=zh_CN&_json=true"
+        )
+        async with asyncio.timeout(15):
+            resp = await self._session.get(url, headers={"User-Agent": UA})
+            data = json.loads(_strip(await resp.text()))
+        if data.get("code") != 0:
+            raise RuntimeError(f"申请二维码失败: {data}")
+        self.qr_url = data["qr"]
+        self.login_url = data["loginUrl"]
+        self.poll_url = data["lp"]
+        return data
+
+    async def wait(self, timeout: float = 180.0) -> dict:
+        """长轮询直到扫码完成，返回含 passToken/userId/ssecurity 的字典。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            left = max(5.0, min(120.0, deadline - time.time()))
+            try:
+                async with asyncio.timeout(left + 5):
+                    resp = await self._session.get(
+                        self.poll_url, headers={"User-Agent": UA}
+                    )
+                    data = json.loads(_strip(await resp.text()))
+            except (TimeoutError, aiohttp.ClientError):
+                continue
+            if data.get("code") == 0 and data.get("passToken"):
+                return data
+            await asyncio.sleep(1.0)
+        raise TimeoutError("二维码超时，请重新生成")
+
+
+async def service_token(
+    session: aiohttp.ClientSession,
+    *,
+    user_id: str,
+    pass_token: str,
+    device_id: str,
+    sid: str = "micoapi",
+) -> dict:
+    """用 passToken 换 serviceToken（同时得到 ssecurity）。"""
+    url = f"{_b('account')}/pass/serviceLogin?sid={sid}&_json=true"
+    headers = {
+        "User-Agent": UA,
+        "Cookie": (
+            f"deviceId={device_id}; sdkVersion=3.9; userId={user_id}; "
+            f"passToken={pass_token}"
+        ),
+    }
+    async with asyncio.timeout(20):
+        async with session.get(url, headers=headers) as resp:
+            data = json.loads(_strip(await resp.text()))
+    if data.get("code") != 0:
+        raise RuntimeError(f"serviceLogin 失败: {data.get('code')} {data.get('desc')}")
+
+    location = data.get("location")
+    nonce = data.get("nonce")
+    ssecurity = data.get("ssecurity")
+    if not location or not nonce or not ssecurity:
+        raise RuntimeError("serviceLogin 未返回 location/nonce/ssecurity")
+
+    nsec = f"nonce={nonce}&{ssecurity}"
+    client_sign = quote(base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode())
+    token = await _follow_for_token(session, location, client_sign, headers)
+    if not token:
+        raise RuntimeError("302 链里没有 serviceToken")
+    return {"service_token": token, "ssecurity": ssecurity, "user_id": user_id}
+
+
+async def _follow_for_token(
+    session: aiohttp.ClientSession, location: str, client_sign: str, headers: dict
+) -> str | None:
+    """跟 302 并收集 Set-Cookie 里的 serviceToken。"""
+    url = f"{location}&clientSign={client_sign}"
+    hdrs = {"User-Agent": UA, "Cookie": headers["Cookie"]}
+    for _ in range(6):
+        async with session.get(url, headers=hdrs, allow_redirects=False) as resp:
+            for raw in resp.headers.getall("Set-Cookie", []):
+                for piece in raw.split(";"):
+                    name, _, value = piece.strip().partition("=")
+                    if name == "serviceToken" and value:
+                        return value
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location")
+                if not loc:
+                    return None
+                url = loc
+                continue
+            return None
+    return None
+
+
+class MiniSession:
+    """持有账号凭据、按需刷新 MiNA / MIoT 两种 serviceToken。"""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        user_id: str,
+        pass_token: str,
+        device_id: str,
+        ssecurity: str,
+        mina_token: str,
+        mina_saved: float,
+        miot_token: str,
+        miot_saved: float,
+    ) -> None:
+        self.session = session
+        self.user_id = user_id
+        self.pass_token = pass_token
+        self.device_id = device_id
+        self.ssecurity = ssecurity
+        self.mina_token = mina_token
+        self.mina_saved = mina_saved
+        self.miot_token = miot_token
+        self.miot_saved = miot_saved
+        self._lock = asyncio.Lock()
+
+    def snapshot(self) -> dict:
+        return {
+            "user_id": self.user_id,
+            "pass_token": self.pass_token,
+            "device_id": self.device_id,
+            "ssecurity": self.ssecurity,
+            "mina_token": self.mina_token,
+            "mina_saved_at": self.mina_saved,
+            "miot_token": self.miot_token,
+            "miot_saved_at": self.miot_saved,
+        }
+
+    async def ensure(self, sid: str, force: bool = False, max_age: float = 0) -> str:
+        async with self._lock:
+            current = self.mina_token if sid == "micoapi" else self.miot_token
+            saved = self.mina_saved if sid == "micoapi" else self.miot_saved
+            # max_age<=0 表示"只要已有 token 就用，不按时间判过期"
+            if current and not force and (
+                max_age <= 0 or (time.time() - saved) < max_age
+            ):
+                return current
+            data = await service_token(
+                self.session,
+                user_id=self.user_id,
+                pass_token=self.pass_token,
+                device_id=self.device_id,
+                sid=sid,
+            )
+            if sid == "micoapi":
+                self.mina_token = data["service_token"]
+                self.mina_saved = time.time()
+            else:
+                self.miot_token = data["service_token"]
+                self.miot_saved = time.time()
+            self.ssecurity = data["ssecurity"] or self.ssecurity
+            return data["service_token"]
+
+
+class MinaClient:
+    """小爱（MiNA）云端接口。"""
+
+    def __init__(self, mini: MiniSession) -> None:
+        self._mini = mini
+
+    async def _get(self, url: str, params: dict | None = None, cookies: dict | None = None):
+        token = await self._mini.ensure("micoapi", max_age=0)
+        cookie = {"userId": self._mini.user_id, "serviceToken": token}
+        if cookies:
+            cookie.update(cookies)
+        headers = {
+            "User-Agent": UA,
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cookie.items()),
+        }
+        async with asyncio.timeout(10):
+            async with self._mini.session.get(
+                url, params=params, headers=headers
+            ) as resp:
+                text = await resp.text()
+                if resp.status == 401:
+                    token = await self._mini.ensure("micoapi", force=True)
+                    headers["Cookie"] = (
+                        f"userId={self._mini.user_id}; serviceToken={token}; "
+                        + "; ".join(f"{k}={v}" for k, v in (cookies or {}).items())
+                    )
+                    async with self._mini.session.get(
+                        url, params=params, headers=headers
+                    ) as retry:
+                        return retry.status, await retry.text()
+                return resp.status, text
+
+    async def device_list(self) -> list:
+        """账号下的小爱设备：每项含 deviceID(uuid) / hardware(型号) / name。"""
+        status, text = await self._get(
+            f"{_b('mina')}/admin/v2/device_list", params={"master": "0"}
+        )
+        if status != 200:
+            return []
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return []
+        return payload.get("data") or []
+
+    async def conversation(self, hardware: str, device_uuid: str, limit: int = 3):
+        """读最近的对话记录。hardware 必须是型号（如 L17A），deviceId 必须是音箱 uuid。"""
+        params = {
+            "source": "dialogu",
+            "hardware": hardware,
+            "timestamp": str(int(time.time() * 1000)),
+            "limit": str(limit),
+        }
+        status, text = await self._get(
+            f"{_b('profile')}/device_profile/v2/conversation",
+            params=params,
+            cookies={"deviceId": device_uuid},
+        )
+        if status != 200:
+            return []
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return []
+        if payload.get("code") != 0:
+            return []
+        inner = payload.get("data")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except ValueError:
+                return []
+        records = (inner or {}).get("records") or []
+        return records
+
+    async def ubus(self, device_uuid: str, method: str, path: str, message: dict):
+        params = {
+            "deviceId": device_uuid,
+            "method": method,
+            "path": path,
+            "requestId": "app_ios_" + binascii.hexlify(os.urandom(15)).decode(),
+        }
+        status, text = await self._get(
+            f"{_b('mina')}/remote/ubus",
+            params=params,
+            cookies={"deviceId": device_uuid},
+        )
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return {"code": -1, "message": text[:200]}
+        inner = data.get("data")
+        if isinstance(inner, str):
+            try:
+                data["data"] = json.loads(inner)
+            except ValueError:
+                pass
+        return data
+
+    async def play_status(self, device_uuid: str) -> dict | None:
+        """静默读取播放状态：{"status": 1 播放中 / 3 空闲, "volume": n}。"""
+        data = await self.ubus(
+            device_uuid, "player_get_play_status", "mediaplayer", {}
+        )
+        info = (data.get("data") or {}).get("info")
+        if isinstance(info, str):
+            try:
+                return json.loads(info)
+            except ValueError:
+                return None
+        if isinstance(info, dict):
+            return info
+        return None
+
+    async def stop(self, device_uuid: str) -> bool:
+        data = await self.ubus(
+            device_uuid,
+            "player_play_operation",
+            "mediaplayer",
+            {"action": "stop", "media": "app_ios"},
+        )
+        return (data.get("data") or {}).get("code") == 0
+
+    async def speak(self, device_uuid: str, text: str) -> dict:
+        """老固件走 ubus 的 TTS（Sound Pro 用 MIoT，这里是兜底）。"""
+        return await self.ubus(device_uuid, "text_to_speech", "mibrain", {"text": text})
+
+
+class MiotClient:
+    """MIoT（米家）云端接口，负责 Play Text 等动作。"""
+
+    def __init__(self, mini: MiniSession) -> None:
+        self._mini = mini
+
+    async def request(self, path: str, data: dict) -> dict:
+        token = await self._mini.ensure("xiaomiio", max_age=0)
+        url = f"{_b('miot')}{path}"
+        params = {"data": json.dumps(data, separators=(",", ":"))}
+        nonce = sg.gen_nonce()
+        signed = sg.signed_nonce(self._mini.ssecurity, nonce)
+        body = sg.generate_enc_params(
+            url, "POST", signed, nonce, params, self._mini.ssecurity
+        )
+        headers = {
+            "User-Agent": UA,
+            "Accept-Encoding": "identity",
+            "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
+            "content-type": "application/x-www-form-urlencoded",
+            "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
+            "Cookie": (
+                f"userId={self._mini.user_id}; serviceToken={token}; "
+                f"yetAnotherServiceToken={token}; locale=zh_CN; timezone=GMT+08:00; "
+                "is_daylight=0; dst_offset=0; channel=MI_APP_STORE"
+            ),
+        }
+        async with asyncio.timeout(10):
+            async with self._mini.session.post(
+                url, data=body, headers=headers
+            ) as resp:
+                text = await resp.text()
+                if resp.status in (401, 403):
+                    await self._mini.ensure("xiaomiio", force=True)
+                    return {"code": resp.status, "message": "token 失效"}
+        try:
+            plain = sg.response_decrypt(signed, text)
+            return json.loads(plain)
+        except (ValueError, binascii.Error) as err:
+            # 有些反向代理/中转会直接返回明文 JSON，容错一次
+            try:
+                return json.loads(text)
+            except ValueError:
+                return {"code": -1, "message": f"解密失败: {err}"}
+
+    async def play_text(self, did: str, text: str) -> dict:
+        return await self.request(
+            "/miotspec/action",
+            {"params": {"did": did, "siid": 7, "aiid": 3, "in": [text]}},
+        )
+
+    async def device_list(self) -> list:
+        data = await self.request(
+            "/home/device_list",
+            {"getVirtualModel": False, "getHuamiDevices": 0},
+        )
+        return ((data.get("result") or {}).get("list")) or []

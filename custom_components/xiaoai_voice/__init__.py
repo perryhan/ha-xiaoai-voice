@@ -1,0 +1,186 @@
+"""小爱语音桥：把「对小爱说的话」变成 Home Assistant 的动作与回答。
+
+* 扫码登录由 config_flow 完成；
+* 这里建立可复用的会话（serviceToken 自动续期）、启动轮询引擎、注册实体；
+* 设备叫什么名字全部由 HA 实体注册表决定，本集成不为任何设备定制。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .const import (
+    CONF_DEVICE_ID,
+    CONF_INTERVAL,
+    CONF_MINA_SAVED,
+    CONF_MINA_TOKEN,
+    CONF_MIOT_SAVED,
+    CONF_MIOT_TOKEN,
+    CONF_MODE,
+    CONF_PASS_TOKEN,
+    CONF_REPLY_DID,
+    CONF_SPEAKERS,
+    CONF_SSECURITY,
+    CONF_USER_ID,
+    DEFAULT_INTERVAL,
+    DOMAIN,
+    MODE_SELECT,
+    TOKEN_REFRESH_AGE,
+)
+from .engine import VoiceEngine
+from . import services as voice_services
+from .xiaomi import api
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = ["sensor", "select", "button"]
+
+
+def _apply_env_bases() -> None:
+    """仅用于自建代理/离线测试：环境变量可覆盖四个接口基址，默认一律走真实小米云。"""
+    api.set_bases(
+        account=os.environ.get("XIAOAI_ACCOUNT_BASE"),
+        mina=os.environ.get("XIAOAI_MINA_BASE"),
+        profile=os.environ.get("XIAOAI_PROFILE_BASE"),
+        miot=os.environ.get("XIAOAI_MIOT_BASE"),
+    )
+
+
+# 配置流在没有任何条目时就会调用接口，所以这里必须先应用一次
+_apply_env_bases()
+
+
+@dataclass
+class XiaoaiRuntime:
+    """一次配置条目对应的运行时。"""
+
+    entry: ConfigEntry
+    mini: api.MiniSession
+    mina: api.MinaClient
+    miot: api.MiotClient
+    speakers: list[dict] = field(default_factory=list)
+    last_seen_ms: int = 0
+    engine: VoiceEngine | None = None
+
+    # ---------------- 供实体读取的只读视图 ----------------
+    @property
+    def listeners(self) -> list:
+        return self.engine.listeners if self.engine else []
+
+    @property
+    def seen_count(self) -> int:
+        return self.engine.counters["heard"] if self.engine else 0
+
+    @property
+    def command_count(self) -> int:
+        return self.engine.counters["acted"] if self.engine else 0
+
+    @property
+    def last_text(self) -> str:
+        return self.engine.last_text if self.engine else ""
+
+    async def async_prepare(self) -> None:
+        """确保 MiNA / MIoT 两侧 token 可用（主动刷新，避免 24h 后静默失效）。"""
+        await self.mini.ensure("micoapi", max_age=TOKEN_REFRESH_AGE)
+        await self.mini.ensure("xiaomiio", max_age=TOKEN_REFRESH_AGE)
+
+    async def async_persist_tokens(self, hass: HomeAssistant) -> None:
+        """把刷新后的 token 写回条目（不触发重载）。"""
+        snap = self.mini.snapshot()
+        data = dict(self.entry.data)
+        data.update(
+            {
+                CONF_PASS_TOKEN: snap["pass_token"],
+                CONF_SSECURITY: snap["ssecurity"],
+                CONF_MINA_TOKEN: snap["mina_token"],
+                CONF_MINA_SAVED: snap["mina_saved_at"],
+                CONF_MIOT_TOKEN: snap["miot_token"],
+                CONF_MIOT_SAVED: snap["miot_saved_at"],
+            }
+        )
+        if data == dict(self.entry.data):
+            return
+        hass.config_entries.async_update_entry(self.entry, data=data)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    _apply_env_bases()
+    session = async_get_clientsession(hass)
+    mini = api.MiniSession(
+        session,
+        user_id=entry.data[CONF_USER_ID],
+        pass_token=entry.data[CONF_PASS_TOKEN],
+        device_id=entry.data[CONF_DEVICE_ID],
+        ssecurity=entry.data[CONF_SSECURITY],
+        mina_token=entry.data.get(CONF_MINA_TOKEN, ""),
+        mina_saved=entry.data.get(CONF_MINA_SAVED, 0),
+        miot_token=entry.data.get(CONF_MIOT_TOKEN, ""),
+        miot_saved=entry.data.get(CONF_MIOT_SAVED, 0),
+    )
+    runtime = XiaoaiRuntime(
+        entry=entry,
+        mini=mini,
+        mina=api.MinaClient(mini),
+        miot=api.MiotClient(mini),
+        speakers=list(entry.data.get(CONF_SPEAKERS) or []),
+    )
+
+    try:
+        await runtime.async_prepare()
+        devices = await runtime.mina.device_list()
+    except Exception as err:  # noqa: BLE001
+        raise ConfigEntryNotReady(f"小米账号不可用: {err}") from err
+
+    if not devices:
+        raise ConfigEntryNotReady("账号下没有可用的小爱音箱")
+
+    online = {d.get("deviceID") for d in devices}
+    runtime.speakers = [s for s in runtime.speakers if s.get("uuid") in online]
+    if not runtime.speakers:
+        raise ConfigEntryNotReady("配置的音箱都不在线")
+
+    await runtime.async_persist_tokens(hass)
+
+    runtime.engine = VoiceEngine(
+        hass,
+        mina=runtime.mina,
+        miot=runtime.miot,
+        speakers=runtime.speakers,
+        mode=entry.options.get(CONF_MODE, entry.data.get(CONF_MODE, MODE_SELECT)),
+        interval=float(entry.options.get(CONF_INTERVAL, entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL))),
+        reply_did=str(entry.options.get(CONF_REPLY_DID, entry.data.get(CONF_REPLY_DID, ""))),
+    )
+    await runtime.engine.async_start()
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
+    await voice_services.async_register(hass)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_reload))
+
+    _LOGGER.info(
+        "小爱语音桥已加载：%d 台音箱，模式 %s",
+        len(runtime.speakers),
+        runtime.engine.mode,
+    )
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    runtime: XiaoaiRuntime | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if runtime and runtime.engine:
+        await runtime.engine.async_stop()
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return unload_ok
+
+
+async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)

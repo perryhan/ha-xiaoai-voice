@@ -1,0 +1,46 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "小爱语音桥 · 扫码登录",
+        "description": "{qr_image}\n\n用「小爱音箱」App 的扫一扫，或手机相机扫码，在手机上点「确认登录」。\n\n**扫完后点下面的「我已扫码，继续」**。二维码 4 分钟内有效，过期就关掉重来。",
+        "submit": "我已扫码，继续"
+      },
+      "scan": {
+        "title": "等待扫码",
+        "description": "请在手机上确认登录，确认后会自动添加。"
+      },
+      "retry": {
+        "title": "登录没有完成",
+        "description": "可以重新生成一张二维码再试一次。",
+        "submit": "重新生成二维码"
+      }
+    },
+    "progress": {
+      "waiting_for_scan": "等待手机扫码…"
+    },
+    "error": {
+      "qr_timeout": "二维码超时，请重新生成。",
+      "token_failed": "换取登录凭证失败，请重试。",
+      "unknown": "出了点问题，请重试。"
+    },
+    "abort": {
+      "qr_request_failed": "无法向小米申请二维码，请检查 Home Assistant 能否访问小米云。",
+      "speaker_list_failed": "拉取音箱列表失败，请稍后重试。",
+      "no_speaker": "这个小米账号下没有可用的小爱音箱。",
+      "already_configured": "这个账号已经添加过了。",
+      "unknown": "未知错误，请重新添加。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "小爱语音桥设置",
+        "data": {
+          "mode": "工作模式",
+          "reply_did": "用哪台音箱回答"
+        }
+      }
+    }
+  }
+}
