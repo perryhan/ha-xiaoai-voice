@@ -1,0 +1,11 @@
+say:
+  name: 让小爱说话
+  description: 让小爱语音桥配置里负责回话的那台小爱音箱，播报一段文字。
+  fields:
+    text:
+      name: 文字
+      description: 要播报的内容。
+      required: true
+      example: 水开了，记得关火
+      selector:
+        text:

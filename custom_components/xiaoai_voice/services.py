@@ -15,9 +15,8 @@ _LOGGER = logging.getLogger(__name__)
 
 SERVICE_SAY = "say"
 ATTR_TEXT = "text"
-ATTR_ENTITY = "entity_id"
 
-SCHEMA_SAY = vol.Schema({vol.Required(ATTR_TEXT): cv.string, vol.Optional(ATTR_ENTITY): cv.string})
+SCHEMA_SAY = vol.Schema({vol.Required(ATTR_TEXT): cv.string})
 
 
 async def async_register(hass: HomeAssistant) -> None:
