@@ -2,6 +2,8 @@
 
 把「你对小爱音箱说的话」变成 Home Assistant 里的动作和回答。
 
+> English: [README.en.md](README.en.md)
+
 对客厅的小爱说一句 **「小爱同学，打开客厅灯」**——它不再只是转给米家，而是由 Home Assistant 直接执行，并用你配置的那台小爱音箱回答你。设备的名称、别名全部来自 Home Assistant，本集成里没有任何写死的设备。
 
 - 扫码一次就添加完成，不需要填 token、不需要改 YAML。
