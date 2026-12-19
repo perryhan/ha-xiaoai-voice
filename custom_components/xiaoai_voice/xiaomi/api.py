@@ -1,4 +1,4 @@
-"""小米云接口：扫码登录、token 换发、MiNA（小爱）与 MIoT（米家）。"""
+"""小米云接口：扫码/账号密码登录、token 换发、MiNA（小爱）与 MIoT（米家）。"""
 
 from __future__ import annotations
 
@@ -33,10 +33,28 @@ def _b(key: str) -> str:
 
 __all__ = [
     "QRLogin",
+    "PasswordLoginError",
+    "password_login",
     "MiniSession",
     "MinaClient",
     "MiotClient",
 ]
+
+
+# 账号登录端点沿用 MiService 验证过的移动端 UA（只用于 serviceLogin/Auth2）
+_LOGIN_UA = (
+    "APP/com.xiaomi.mihome APPV/11.3.203 iosPassportSDK/4.2.50 iOS/26.3.1 "
+    "MK/aVBob25lMTcsMg== DEVT/aVBob25l DEVS/aU9T BRA/QXBwbGU= L/zh_CN"
+)
+
+
+class PasswordLoginError(Exception):
+    """账号密码登录失败；reason 用于配置流程的本地化错误提示。"""
+
+    def __init__(self, reason: str, code: int | None = None) -> None:
+        super().__init__(f"账号密码登录失败: {reason}")
+        self.reason = reason
+        self.code = code
 
 
 def _strip(text: str) -> str:
@@ -52,7 +70,7 @@ def _rand_device_id() -> str:
 
 
 class QRLogin:
-    """扫码登录：申请二维码 + 长轮询等待扫码确认。"""
+    """扫码登录：申请并下载官方二维码 PNG + 长轮询等待扫码确认。"""
 
     def __init__(self, session: aiohttp.ClientSession, sid: str = "micoapi") -> None:
         self._session = session
@@ -60,6 +78,7 @@ class QRLogin:
         self.qr_url: str = ""
         self.login_url: str = ""
         self.poll_url: str = ""
+        self.qr_bytes: bytes = b""
 
     async def request(self) -> dict:
         url = (
@@ -67,13 +86,30 @@ class QRLogin:
             "&_locale=zh_CN&_json=true"
         )
         async with asyncio.timeout(15):
-            resp = await self._session.get(url, headers={"User-Agent": UA})
-            data = json.loads(_strip(await resp.text()))
-        if data.get("code") != 0:
+            async with self._session.get(url, headers={"User-Agent": UA}) as resp:
+                data = json.loads(_strip(await resp.text()))
+        if data.get("code") != 0 or not data.get("qr"):
             raise RuntimeError(f"申请二维码失败: {data}")
         self.qr_url = data["qr"]
-        self.login_url = data["loginUrl"]
-        self.poll_url = data["lp"]
+        self.login_url = data.get("loginUrl", "")
+        self.poll_url = data.get("lp", "")
+        if not self.poll_url:
+            raise RuntimeError("申请二维码失败：未返回状态轮询地址")
+
+        # 小米的 qr 字段是「官方二维码图片」的地址，直接 GET 就得到 PNG，
+        # 不能再把这个地址交给 qrcode 二次编码（那样扫出来只是图片链接）。
+        async with asyncio.timeout(15):
+            async with self._session.get(
+                self.qr_url, headers={"User-Agent": UA}
+            ) as img:
+                png = await img.read()
+                ctype = img.headers.get("Content-Type", "")
+                status = img.status
+        if status != 200 or not ctype.lower().startswith("image/"):
+            raise RuntimeError(f"下载二维码图片失败: HTTP {status}")
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("下载二维码图片失败：返回内容不是 PNG")
+        self.qr_bytes = png
         return data
 
     async def wait(self, timeout: float = 180.0) -> dict:
@@ -93,6 +129,89 @@ class QRLogin:
                 return data
             await asyncio.sleep(1.0)
         raise TimeoutError("二维码超时，请重新生成")
+
+
+async def password_login(
+    session: aiohttp.ClientSession,
+    *,
+    username: str,
+    password: str,
+    device_id: str | None = None,
+    sid: str = "micoapi",
+) -> dict:
+    """小米账号（手机号/邮箱/小米 ID）+ 密码登录，返回换取 token 所需凭据。
+
+    协议字段与 MiService 的 MiAccount._serviceLogin / serviceLoginAuth2 一致：
+    serviceLogin 取 qs/sid/_sign/callback，再 POST Auth2（user + 大写 MD5 hash）。
+    本函数不保存、不打印账号或密码；session 应由调用方用独立的 cookie jar 持有。
+    """
+    username = username.strip()
+    if not username or not password:
+        raise PasswordLoginError("missing_credentials")
+    device_id = device_id or _rand_device_id()
+    headers = {"User-Agent": _LOGIN_UA}
+    cookies = f"sdkVersion=3.9; deviceId={device_id}"
+
+    async def call(uri: str, data: dict | None = None) -> dict:
+        url = f"{_b('account')}/pass/{uri}"
+        try:
+            async with asyncio.timeout(20):
+                async with session.request(
+                    "GET" if data is None else "POST",
+                    url,
+                    data=data,
+                    headers={**headers, "Cookie": cookies},
+                ) as resp:
+                    raw = await resp.text()
+            return json.loads(_strip(raw))
+        except (TimeoutError, aiohttp.ClientError, ValueError) as err:
+            raise PasswordLoginError("network") from err
+
+    resp = await call(f"serviceLogin?sid={sid}&_json=true")
+    if resp.get("code") != 0:
+        required = ("qs", "sid", "_sign", "callback")
+        if not all(resp.get(key) for key in required):
+            raise PasswordLoginError("login_failed", resp.get("code"))
+        resp = await call(
+            "serviceLoginAuth2",
+            {
+                "_json": "true",
+                "qs": resp["qs"],
+                "sid": resp["sid"],
+                "_sign": resp["_sign"],
+                "callback": resp["callback"],
+                "user": username,
+                "hash": hashlib.md5(password.encode()).hexdigest().upper(),
+            },
+        )
+
+    if resp.get("notificationUrl"):
+        # 该账号被小米要求短信/邮箱二次验证；当前配置流程不收集验证码。
+        raise PasswordLoginError("otp_required", resp.get("code"))
+    code = resp.get("code")
+    if code != 0:
+        if resp.get("captchaUrl"):
+            raise PasswordLoginError("captcha_required", code)
+        if code == 70022:
+            raise PasswordLoginError("rate_limited", code)
+        if code in (70016, 70017, 87001):
+            raise PasswordLoginError("invalid_auth", code)
+        raise PasswordLoginError("login_failed", code)
+
+    missing = [
+        key
+        for key in ("userId", "passToken", "location", "nonce", "ssecurity")
+        if not resp.get(key)
+    ]
+    if missing:
+        raise PasswordLoginError("login_failed", code)
+    return {
+        "user_id": str(resp["userId"]),
+        "pass_token": str(resp["passToken"]),
+        "ssecurity": str(resp["ssecurity"]),
+        "c_user_id": str(resp.get("cUserId") or ""),
+        "device_id": device_id,
+    }
 
 
 async def service_token(

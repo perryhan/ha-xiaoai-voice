@@ -4,7 +4,7 @@ Turn what you say to your Xiaomi Xiaoai smart speaker into real Home Assistant a
 
 Say **"Xiaoai, turn on the living room light"** to the speaker in your living room. Instead of blindly forwarding to Mi Home, Home Assistant handles the command directly using its own entities and replies through the Xiaoai speaker you choose.
 
-- **One QR scan to set up.** No token pasting, no YAML.
+- **Sign in by QR or Xiaomi account and password.** No token pasting, no YAML. A confirmed QR scan finishes automatically.
 - **A pure integration that runs inside Home Assistant.** No add-on, no external bridge process or script — as long as HA can reach Xiaomi cloud.
 - Works with **all lights, switches, covers, fans and climate entities** in HA, matched by their names or aliases.
 - Anything it cannot map to a device (e.g. "what time is it?") is delegated to Home Assistant's Assist.
@@ -18,7 +18,9 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 1. Open **Marketplace → Browse → Add from GitHub link** (top right) and paste `https://github.com/perryhan/ha-xiaoai-voice`.
 2. The first time you use Marketplace you must accept the risk notice. Adding a custom repository also requires connecting GitHub as prompted (open `https://github.com/login/device`, enter the one-time code and authorize). This is a requirement of Home Assistant's official Marketplace; it only reads public information and never gives this integration access to your GitHub account.
 3. Find **Xiaoai Voice (小爱语音桥)** in the list, install it and restart Home Assistant.
-4. **Settings → Devices & services → Add integration → Xiaoai Voice**. Scan the QR code shown in the dialog with the 「小爱音箱」 app or your phone camera, confirm the login on your phone, then press **Submit** in the dialog (you may press it before scanning; HA will wait for the scan and continue automatically).
+4. **Settings → Devices & services → Add integration → Xiaoai Voice** and choose a sign-in method:
+   - **QR sign-in (recommended)**: the dialog shows the official Xiaomi login QR image. Follow Xiaomi's tip (on a Xiaomi phone, open Settings → Mi Account → scan) or use another scanner, then confirm on the phone. The integration polls the login status; **after confirmation it exchanges the token and finishes automatically — no manual submit**.
+   - **Account and password**: enter your Xiaomi account (phone number, email or Mi ID) and password. The password is used only for this sign-in and is not stored. If Xiaomi asks for SMS/email two-factor verification or an image captcha, the dialog asks you to use QR sign-in instead.
 
 > This repository is not in the Marketplace default catalog yet, so for now use the **Add from GitHub link** custom-repository entry.
 
@@ -50,7 +52,10 @@ A service `xiaoai_voice.say` is also provided so automations can make the speake
 ## FAQ
 
 **Do I have to give it my account password?**
-No. Scan the QR code and confirm on your phone. Tokens are stored only in your own Home Assistant configuration and are never uploaded anywhere else.
+No. You can simply scan the QR code and confirm on your phone, or choose account-and-password sign-in in the dialog. Either credential is used only to obtain a token from Xiaomi; the password is never stored. Tokens are stored only in your own Home Assistant configuration and are never uploaded anywhere else.
+
+**The QR code is not recognized / sign-in does not finish. What should I try?**
+Make sure you are scanning the image returned by Xiaomi's official endpoint, not the old QR that re-encoded a link (fixed in 0.4.1). On a Xiaomi phone, try Settings → Mi Account, or your system camera. If one app cannot read it, try another scanner or close the dialog and use account-and-password sign-in.
 
 **Will it interrupt Xiaoai's native answer?**
 It tries to stop the native answer through a Xiaomi cloud call and then asks the speaker to read HA's answer via Mi Home. Behaviour differs by model and firmware: some models only play HA's reply, others may let you hear part of the native answer first or cannot be stopped at all.

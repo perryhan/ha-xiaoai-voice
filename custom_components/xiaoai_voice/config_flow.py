@@ -1,9 +1,11 @@
-"""配置流程：扫码登录小米账号 → 自动完成。
+"""配置流程：扫码或账号密码登录小米账号 → 自动完成。
 
 面向外部用户：
   * 不预置任何 userId / passToken / deviceId；
-  * 扫码结果只用于换取 token，token 存在配置条目里，日志不打印；
-  * 扫一次码就完成添加：默认接管账号下所有小爱音箱，之后可在「选项」里改。
+  * 二维码由小米官方接口直接给出 PNG，扫码后 HA 自动轮询并在手机确认后完成；
+  * 也可用小米账号（手机号/邮箱/小米 ID）+ 密码登录；
+  * 凭据只用于换取 token，token 存在配置条目里，日志不打印；
+  * 默认接管账号下所有小爱音箱，之后可在「选项」里改。
 """
 
 from __future__ import annotations
@@ -13,9 +15,9 @@ import json
 import logging
 import os
 
+import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.components import persistent_notification
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -25,6 +27,9 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from .const import (
@@ -52,6 +57,8 @@ _LOGGER = logging.getLogger(__name__)
 
 QR_FILE = "xiaoai_voice_qr.png"
 QR_PATH = f"/local/{QR_FILE}"
+CONF_USERNAME = "username"
+CONF_PASSWORD = "password"
 
 
 def _base_url(hass) -> str:
@@ -66,11 +73,12 @@ def _base_url(hass) -> str:
         return ""
 
 
-def _make_qr(url: str, path: str) -> None:
-    import qrcode
-
-    img = qrcode.make(url)
-    img.save(path)
+def _write_qr(png: bytes, path: str) -> None:
+    """把小米接口返回的官方二维码 PNG 原样落盘。"""
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as fp:
+        fp.write(png)
+    os.replace(tmp, path)
 
 
 class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -85,33 +93,35 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._error: str | None = None
         self._qr_md = ""
         self._qr_base = ""
+        self._username = ""
 
-    # ---------- 第一步：扫码 ----------
+    # ---------- 第一步：选择登录方式 ----------
     async def async_step_user(self, user_input=None) -> FlowResult:
-        """把二维码直接画在对话框里：用户扫完点"提交"，没扫完就转成等待态。"""
-        if self._login is None:
-            session = async_get_clientsession(self.hass)
-            self._login = api.QRLogin(session)
-            try:
-                data = await self._login.request()
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error("申请二维码失败: %s", err)
-                return self.async_abort(reason="qr_request_failed")
-
-            await self._publish_qr(data["qr"])
-            self._task = self.hass.async_create_task(self._wait_scan())
-
-        if user_input is not None:
-            return await self.async_step_scan()
-
-        return self.async_show_form(
+        """提供「扫码登录」和「账号密码登录」两种方式。"""
+        return self.async_show_menu(
             step_id="user",
-            data_schema=vol.Schema({}),
-            description_placeholders={
-                "qr_image": self._qr_md,
-                "qr_link": self._login.qr_url if self._login else "",
-            },
+            menu_options=["qr", "password"],
         )
+
+    # ---------- 扫码登录：对话框直接显示官方二维码，自动轮询状态 ----------
+    async def async_step_qr(self, user_input=None) -> FlowResult:
+        """申请官方二维码 PNG，然后进入带二维码的进度页等待扫码确认。"""
+        self._login = None
+        self._task = None
+        self._who = {}
+        self._error = None
+        self._qr_md = ""
+        session = async_get_clientsession(self.hass)
+        self._login = api.QRLogin(session)
+        try:
+            data = await self._login.request()
+            await self._publish_qr(self._login.qr_bytes, data.get("qr", ""))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.error("申请/保存二维码失败: %s", err)
+            self._login = None
+            return self.async_abort(reason="qr_request_failed")
+        self._task = self.hass.async_create_task(self._wait_scan())
+        return await self.async_step_scan()
 
     async def _wait_scan(self) -> None:
         assert self._login is not None
@@ -126,30 +136,18 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "c_user_id": str(raw.get("cUserId") or ""),
         }
 
-    async def _publish_qr(self, url: str) -> None:
-        """生成 PNG 放到 /config/www，并把 markdown 图片串留给对话框显示。"""
+    async def _publish_qr(self, png: bytes, _url: str = "") -> None:
+        """把官方二维码 PNG 放到 /config/www，并把 markdown 图片串留给对话框。"""
         www = self.hass.config.path("www")
         await self.hass.async_add_executor_job(os.makedirs, www, 0o755, True)
         path = os.path.join(www, QR_FILE)
         stamp = int(self.hass.loop.time())
         base = _base_url(self.hass)
+        if not base:
+            raise RuntimeError("Home Assistant 没有可用的内部/外部地址，无法显示二维码")
         self._qr_base = base
-        try:
-            await self.hass.async_add_executor_job(_make_qr, url, path)
-            if base:
-                self._qr_md = f"![二维码]({base}{QR_PATH}?t={stamp})"
-            else:
-                self._qr_md = ""
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("生成二维码图片失败: %s", err)
-            self._qr_md = ""
-        persistent_notification.async_create(
-            self.hass,
-            f"用「小爱音箱」App 或手机相机扫描二维码完成登录。"
-            f"\n\n{self._qr_md}\n\n二维码原始链接：{url}",
-            title="小爱语音桥 · 扫码登录",
-            notification_id=f"{DOMAIN}_qr",
-        )
+        await self.hass.async_add_executor_job(_write_qr, png, path)
+        self._qr_md = f"![二维码]({base}{QR_PATH}?t={stamp})"
 
     def _progress(self) -> FlowResult:
         return self.async_show_progress(
@@ -157,8 +155,7 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             progress_action="waiting_for_scan",
             progress_task=self._task,
             description_placeholders={
-                "qr_url": f"{self._qr_base}{QR_PATH}" if self._qr_base else QR_PATH,
-                "qr_link": self._login.qr_url if self._login else "",
+                "qr_image": self._qr_md,
             },
         )
 
@@ -167,8 +164,6 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="unknown")
         if not self._task.done():
             return self._progress()
-
-        persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_qr")
 
         err = self._task.exception()
         if err is not None:
@@ -211,7 +206,62 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors={"base": self._error or "unknown"},
             )
         self._error = ""
-        return await self.async_step_user()
+        return await self.async_step_qr()
+
+    # ---------- 账号密码登录 ----------
+    def _password_form(self) -> FlowResult:
+        errors = {"base": self._error} if self._error else {}
+        return self.async_show_form(
+            step_id="password",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_USERNAME, default=self._username): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.TEXT)
+                    ),
+                    vol.Required(CONF_PASSWORD): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    ),
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_password(self, user_input=None) -> FlowResult:
+        """小米账号 + 密码登录；密码只在本次请求内使用，不保存。"""
+        if user_input is None:
+            return self._password_form()
+        username = str(user_input.get(CONF_USERNAME, "")).strip()
+        password = str(user_input.get(CONF_PASSWORD, ""))
+        self._username = username
+        if not username or not password:
+            self._error = "missing_credentials"
+            return self._password_form()
+        self._error = None
+        try:
+            async with aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True)
+            ) as session:
+                creds = await api.password_login(
+                    session, username=username, password=password
+                )
+                tokens = await api.service_token(
+                    session,
+                    user_id=creds["user_id"],
+                    pass_token=creds["pass_token"],
+                    device_id=creds["device_id"],
+                    sid="micoapi",
+                )
+        except api.PasswordLoginError as err:
+            _LOGGER.warning("账号密码登录失败: %s (code=%s)", err.reason, err.code)
+            self._error = err.reason
+            return self._password_form()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("账号密码登录换取凭证失败: %s", type(err).__name__)
+            self._error = "login_failed"
+            return self._password_form()
+        self._who = {**creds, **tokens}
+        self._who["device_id"] = creds["device_id"]
+        return await self.async_step_finish()
 
     # ---------- 自动完成：接管账号下所有小爱音箱 ----------
     async def async_step_finish(self, user_input=None) -> FlowResult:
