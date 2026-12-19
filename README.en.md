@@ -37,15 +37,15 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 3. A vague command such as "turn on the light" without naming a device gets a follow-up question.
 4. Simple questions like "what time is it?" are answered; other questions are handed to HA Assist.
 
-Choose one of three modes in **Settings → Devices & services → Xiaoai Voice → Configure**:
+Choose one of three modes in **Settings → Devices & services → Xiaoai Voice → Configure** (the default is Selective takeover):
 
 | Mode | Behaviour |
 | --- | --- |
-| Listen only | Log what was heard; never interrupt or reply (debug) |
-| Respond to named devices only (default, recommended) | Only take over commands that name a light / switch / cover / fan / climate in HA; everything else stays with Xiaoai |
-| Take over all commands | Handle every command in HA and reply — music and alarms included, use with care |
+| Selective takeover | Only take over commands that map to a light / switch / cover / fan / climate in HA; everything else stays with Xiaoai |
+| Full takeover | Handle every command in HA and reply, including questions passed to HA Assist |
+| Silent takeover | Still execute recognised commands, but never speak a reply |
 
-In the same dialog you can pick which Xiaoai speaker should speak the replies. All Xiaoai speakers on the account are discovered automatically.
+In the same dialog you can pick which Xiaoai speaker should speak the replies. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
 
 A service `xiaoai_voice.say` is also provided so automations can make the speaker announce a piece of text.
 

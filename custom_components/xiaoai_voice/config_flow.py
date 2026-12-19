@@ -51,7 +51,10 @@ from .const import (
     MODE_LABELS,
     MODE_SELECT,
     MODES,
+    map_miot_devices,
+    normalize_mode,
     speaker_labels,
+    speaker_uuid_for_id,
 )
 from .xiaomi import api
 
@@ -348,33 +351,21 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _match_miot(self, mini, devices: list[dict]) -> dict[str, str]:
-        """把 MiNA 音箱映射到米家的数字 did（按型号+名称配对，配不上就留空）。"""
+        """把 MiNA 音箱映射到米家的数字 did。
+
+        优先使用 MiNA device_list 自带的权威字段 miotDID；只有缺失时才查
+        MIoT 列表并按型号+名称唯一匹配，绝不把同名同型号音箱混成一台。
+        """
+        mapping = map_miot_devices(devices, [])
+        expected = {str(d.get("deviceID")) for d in devices if d.get("deviceID")}
+        if len(mapping) >= len(expected):
+            return mapping
         try:
             raw = await api.MiotClient(mini).device_list()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("拉取米家设备列表失败，发声将只走 MiNA: %s", err)
-            return {}
-        exact: dict[tuple, str] = {}
-        loose: dict[str, str] = {}
-        for d in raw:
-            did = d.get("did") or d.get("deviceID")
-            if not did:
-                continue
-            model = (d.get("model") or "").lower()
-            name = d.get("name") or ""
-            if model and name:
-                exact[(model, name)] = str(did)
-            if name:
-                loose.setdefault(name, str(did))
-        mapping: dict[str, str] = {}
-        for d in devices:
-            hw = (d.get("hardware") or "").lower()
-            name = d.get("name") or ""
-            mapping[d["deviceID"]] = (
-                exact.get((f"xiaomi.wifispeaker.{hw}", name))
-                or loose.get(name)
-                or ""
-            )
+            _LOGGER.warning("拉取米家设备列表失败，保留已按 miotDID 配好的映射: %s", err)
+            return mapping
+        mapping = map_miot_devices(devices, raw)
         return mapping
 
     # ---------- 选项 ----------
@@ -399,25 +390,31 @@ class XiaoaiVoiceOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(data={**self._entry.options, **user_input})
 
         current = {**{CONF_MODE: MODE_SELECT, CONF_REPLY_DID: ""}, **self._entry.options}
+        current_mode = normalize_mode(current.get(CONF_MODE))
         speakers = self._entry.data.get(CONF_SPEAKERS) or []
         labels = speaker_labels(speakers)
         mode_options = [SelectOptionDict(value=m, label=MODE_LABELS[m]) for m in MODES]
+        wanted_reply = current.get(CONF_REPLY_DID) or self._entry.data.get(CONF_REPLY_DID)
+        default_reply = speaker_uuid_for_id(speakers, wanted_reply) or (
+            str(speakers[0].get("uuid") or "") if speakers else ""
+        )
+        reply_field = (
+            vol.Optional(CONF_REPLY_DID, default=default_reply)
+            if default_reply
+            else vol.Optional(CONF_REPLY_DID)
+        )
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
                     vol.Required(
-                        CONF_MODE, default=current.get(CONF_MODE, MODE_SELECT)
+                        CONF_MODE, default=current_mode
                     ): SelectSelector(
                         SelectSelectorConfig(
                             options=mode_options, mode=SelectSelectorMode.LIST
                         )
                     ),
-                    vol.Optional(
-                        CONF_REPLY_DID,
-                        default=self._entry.options.get(CONF_REPLY_DID)
-                        or self._entry.data.get(CONF_REPLY_DID),
-                    ): SelectSelector(
+                    reply_field: SelectSelector(
                         SelectSelectorConfig(
                             options=[
                                 SelectOptionDict(value=s["uuid"], label=label)

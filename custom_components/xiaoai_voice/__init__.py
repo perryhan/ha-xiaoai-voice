@@ -33,6 +33,9 @@ from .const import (
     DOMAIN,
     MODE_SELECT,
     TOKEN_REFRESH_AGE,
+    normalize_mode,
+    speaker_uuid_for_id,
+    sync_speakers_from_devices,
 )
 from .engine import VoiceEngine
 from . import services as voice_services
@@ -141,6 +144,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not devices:
         raise ConfigEntryNotReady("账号下没有可用的小爱音箱")
 
+    # 旧版按同名+同型号去猜 MIoT did，会让两台同名 Sound Pro 共用同一台。
+    # MiNA device_list 自带权威 miotDID：每次加载都对一次，并自动写回旧条目。
+    synced, speakers_changed = sync_speakers_from_devices(runtime.speakers, devices)
+    data_updates: dict = {}
+    if speakers_changed:
+        data_updates[CONF_SPEAKERS] = synced
+        _LOGGER.info("已按小米设备列表修正 %d 台音箱的 MIoT 发声映射", len(synced))
+    raw_reply = entry.data.get(CONF_REPLY_DID) or ""
+    canonical_reply = speaker_uuid_for_id(synced, raw_reply)
+    if canonical_reply and canonical_reply != raw_reply:
+        data_updates[CONF_REPLY_DID] = canonical_reply
+    if data_updates:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, **data_updates}
+        )
+    runtime.speakers = synced
+
     online = {d.get("deviceID") for d in devices}
     runtime.speakers = [s for s in runtime.speakers if s.get("uuid") in online]
     if not runtime.speakers:
@@ -153,7 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         mina=runtime.mina,
         miot=runtime.miot,
         speakers=runtime.speakers,
-        mode=entry.options.get(CONF_MODE, entry.data.get(CONF_MODE, MODE_SELECT)),
+        mode=normalize_mode(entry.options.get(CONF_MODE, entry.data.get(CONF_MODE, MODE_SELECT))),
         interval=float(entry.options.get(CONF_INTERVAL, entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL))),
         reply_did=str(entry.options.get(CONF_REPLY_DID, entry.data.get(CONF_REPLY_DID, ""))),
     )

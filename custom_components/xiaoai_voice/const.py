@@ -18,21 +18,32 @@ CONF_INTERVAL = "interval"
 CONF_MODE = "mode"
 
 # ---- 模式 ----
-MODE_OBSERVE = "observe"
 MODE_SELECT = "select"
 MODE_ALL = "all"
-MODES = (MODE_OBSERVE, MODE_SELECT, MODE_ALL)
+MODE_SILENT = "silent"
+# 旧版把静默模式存成 observe；读取时一律归一到 silent。
+MODE_OBSERVE = "observe"
+MODES = (MODE_SELECT, MODE_ALL, MODE_SILENT)
 MODE_LABELS = {
-    MODE_OBSERVE: "只听不做：只记录听到的话，不打断小爱、不回话",
-    MODE_SELECT: "只回应点名的设备（推荐）：说到家里的灯/开关等才接管",
-    MODE_ALL: "接管所有指令：包括音乐、闹钟等，都会由 Home Assistant 回答",
+    MODE_SELECT: "选择性接管",
+    MODE_ALL: "全部接管",
+    MODE_SILENT: "静默接管",
 }
-# 设备页上下拉框直接显示的短标签；配置条目里仍保存 observe/select/all 原值。
-MODE_UI_LABELS = {
-    MODE_OBSERVE: "只听不做（只记录）",
-    MODE_SELECT: "只回应点名的设备（推荐）",
-    MODE_ALL: "接管所有指令",
+MODE_DESCRIPTIONS = {
+    MODE_SELECT: "只接管能对应到家里的灯、开关、窗帘、风扇、空调等实体的指令，其余交给小爱。",
+    MODE_ALL: "所有指令都由 Home Assistant 接管并回话，包括交给 HA 助手的问题。",
+    MODE_SILENT: "识别到的指令照常执行，但不发声、不回话。",
 }
+# 设备页下拉框和配置页使用同一套中文名称。
+MODE_UI_LABELS = dict(MODE_LABELS)
+
+
+def normalize_mode(value: object) -> str:
+    """把旧配置里的 observe 当作 silent，未知值回落到默认的选择性接管。"""
+    mode = _text(value)
+    if mode == MODE_OBSERVE:
+        return MODE_SILENT
+    return mode if mode in MODES else MODE_SELECT
 
 
 def speaker_labels(speakers: list[dict]) -> list[str]:
@@ -51,6 +62,111 @@ def speaker_labels(speakers: list[dict]) -> list[str]:
         else:
             labels.append(name)
     return labels
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def speaker_uuid_for_id(speakers: list[dict], value: object) -> str:
+    """把旧条目里的数字 miot did 或 uuid 统一解析成 MiNA uuid。"""
+    wanted = _text(value)
+    if not wanted:
+        return ""
+    for speaker in speakers:
+        ids = {
+            _text(speaker.get("uuid")),
+            _text(speaker.get("miot")),
+            _text(speaker.get("did")),
+        }
+        if wanted in ids:
+            return _text(speaker.get("uuid"))
+    return ""
+
+
+def find_speaker_by_id(speakers: list[dict], value: object) -> dict | None:
+    """按 MiNA uuid 或 MIoT did 找目标音箱；空值不匹配任何音箱。"""
+    wanted = _text(value)
+    if not wanted:
+        return None
+    for speaker in speakers:
+        ids = {
+            _text(speaker.get("uuid")),
+            _text(speaker.get("miot")),
+            _text(speaker.get("did")),
+        }
+        if wanted in ids:
+            return speaker
+    return None
+
+
+def sync_speakers_from_devices(speakers: list[dict], devices: list[dict]) -> tuple[list[dict], bool]:
+    """用 MiNA device_list 自带的 miotDID 修正配置条目的音箱映射。
+
+    MiNA 的设备号是 uuid，MIoT PlayText 用的是另一个数字 did。旧版按型号和
+    名称去 MIoT 列表里猜，同名同型号的两台音箱会全被配到同一台。这里直接读
+    MiNA 返回的权威字段 miotDID，已有条目在 HA 启动时也会自动修正。
+    """
+    authoritative: dict[str, str] = {}
+    for device in devices:
+        uuid = _text(device.get("deviceID"))
+        did = _text(device.get("miotDID"))
+        if uuid and did and did != "0":
+            authoritative[uuid] = did
+    synced: list[dict] = []
+    changed = False
+    for speaker in speakers:
+        item = dict(speaker)
+        did = authoritative.get(_text(item.get("uuid")))
+        if did and _text(item.get("miot")) != did:
+            item["miot"] = did
+            changed = True
+        synced.append(item)
+    return synced, changed
+
+
+def map_miot_devices(devices: list[dict], raw_devices: list[dict]) -> dict[str, str]:
+    """MiNA uuid → MIoT did；优先 miotDID，缺失时只接受唯一匹配的兜底。"""
+    mapping: dict[str, str] = {}
+    for device in devices:
+        uuid = _text(device.get("deviceID"))
+        did = _text(device.get("miotDID"))
+        if uuid and did and did != "0":
+            mapping[uuid] = did
+
+    missing = [
+        d for d in devices
+        if _text(d.get("deviceID")) and _text(d.get("deviceID")) not in mapping
+    ]
+    if not missing or not raw_devices:
+        return mapping
+
+    exact: dict[tuple[str, str], set[str]] = {}
+    loose: dict[str, set[str]] = {}
+    for raw in raw_devices:
+        did = _text(raw.get("did") or raw.get("deviceID"))
+        if not did:
+            continue
+        model = _text(raw.get("model")).lower()
+        name = _text(raw.get("name"))
+        if model and name:
+            exact.setdefault((model, name), set()).add(did)
+        if name:
+            loose.setdefault(name, set()).add(did)
+
+    for device in missing:
+        uuid = _text(device.get("deviceID"))
+        hw = _text(device.get("hardware")).lower()
+        name = _text(device.get("name"))
+        candidates = exact.get((f"xiaomi.wifispeaker.{hw}", name), set()) if hw and name else set()
+        if len(candidates) != 1 and name:
+            candidates = loose.get(name, set())
+        # 重名时无法判断是哪一台，宁可不填也不能把另一台音箱配错。
+        if len(candidates) == 1:
+            mapping[uuid] = next(iter(candidates))
+    return mapping
 
 DEFAULT_INTERVAL = 0.1
 MIN_INTERVAL = 0.05

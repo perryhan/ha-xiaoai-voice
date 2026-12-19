@@ -13,12 +13,11 @@ import time
 from homeassistant.core import Context, HomeAssistant
 
 from .const import (
-    CONF_INTERVAL,
-    CONF_MODE,
-    CONF_REPLY_DID,
     MODE_ALL,
-    MODE_OBSERVE,
     MODE_SELECT,
+    MODE_SILENT,
+    find_speaker_by_id,
+    normalize_mode,
 )
 from .matcher import Matcher
 from .speaker import Speaker
@@ -46,7 +45,7 @@ class VoiceEngine:
         self.mina = mina
         self.miot = miot
         self.speakers = speakers
-        self.mode = mode
+        self.mode = normalize_mode(mode)
         self.interval = interval
         self.reply_did = reply_did
         self.matcher = Matcher(hass)
@@ -116,10 +115,14 @@ class VoiceEngine:
         lat = time.time() - (rec.get("time", 0) / 1000.0 if rec.get("time") else time.time())
         _LOGGER.debug("[%s] 收到：%s (lag=%.2fs)", spk.get("name"), text, lat)
 
-        takeover = self.mode == MODE_ALL or (self.mode == MODE_SELECT and self.matcher.prefilter(text))
-        if self.mode == MODE_OBSERVE or not takeover:
+        mode = normalize_mode(self.mode)
+        silent = mode == MODE_SILENT
+        takeover = mode in (MODE_ALL, MODE_SILENT) or (
+            mode == MODE_SELECT and self.matcher.prefilter(text)
+        )
+        if not takeover:
             kind, payload = self.matcher.route(text)
-            _LOGGER.debug("[observe] 本应处理：%s -> %s", text, kind)
+            _LOGGER.debug("[%s] 不接管：%s -> %s", mode, text, kind)
             return
 
         gen = self.speaker.new_generation()
@@ -129,7 +132,8 @@ class VoiceEngine:
 
         kind, payload = self.matcher.route(text)
         if kind == "say":
-            await self._say(target, payload)
+            if not silent:
+                await self._say(target, payload)
             self.hass.async_create_task(self.speaker.after(target, gen))
             return
 
@@ -142,14 +146,25 @@ class VoiceEngine:
                 reply = warn
             else:
                 self.counters["acted"] += 1
-            await self._say(target, reply)
+            if not silent:
+                await self._say(target, reply)
+            else:
+                _LOGGER.debug("[silent] 已执行：%s -> %s", text, reply)
             self.hass.async_create_task(self.speaker.after(target, gen))
             return
 
         # 本地判不了 → 交给 HA 自己的意图引擎当裁判
         speech = await self._ask_home_assistant(text)
         if speech:
-            await self._say(target, speech)
+            if not silent:
+                await self._say(target, speech)
+            else:
+                _LOGGER.debug("[silent] HA 已处理（不回话）：%s", text)
+            self.hass.async_create_task(self.speaker.after(target, gen))
+            return
+
+        if silent:
+            # 静默接管：保持安静，不补任何 TTS；只让看门狗压住小爱的原生回答。
             self.hass.async_create_task(self.speaker.after(target, gen))
             return
 
@@ -187,14 +202,8 @@ class VoiceEngine:
         return text if 0 < len(text) <= 80 else ""
 
     def _reply_speaker(self, spk: dict) -> dict:
-        want = str(self.reply_did or "").strip()
-        if not want:
-            return spk
-        for item in self.speakers:
-            # 配置里存的是 MiNA 的 uuid（语音选项下拉框的值）；老条目可能存的是数字 miot did
-            if want in (str(item.get("uuid") or ""), str(item.get("miot") or "")):
-                return item
-        return spk
+        # 配置里存的是 MiNA 的 uuid；同时兼容老条目可能存过的数字 miot did。
+        return find_speaker_by_id(self.speakers, self.reply_did) or spk
 
     async def _say(self, spk: dict, text: str) -> None:
         if not text:

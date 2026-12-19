@@ -16,6 +16,8 @@ from .const import (
     DOMAIN,
     MODE_SELECT,
     MODE_UI_LABELS,
+    find_speaker_by_id,
+    normalize_mode,
     speaker_labels,
 )
 from . import XiaoaiRuntime
@@ -74,7 +76,7 @@ class _Base(SensorEntity):
         if not want:
             return "跟随发起指令的音箱"
         for speaker, label in zip(speakers, self._speakers):
-            if want in (str(speaker.get("uuid") or ""), str(speaker.get("miot") or "")):
+            if find_speaker_by_id([speaker], want):
                 return label
         return "跟随发起指令的音箱"
 
@@ -82,7 +84,7 @@ class _Base(SensorEntity):
     def extra_state_attributes(self) -> dict:
         return {
             "speakers": self._speakers,
-            "mode": self.runtime.entry.options.get(CONF_MODE),
+            "mode": normalize_mode(self.runtime.entry.options.get(CONF_MODE)),
             "commands": self.runtime.command_count,
             "configured": [
                 label
@@ -110,7 +112,7 @@ class SpeakerCountSensor(_Base):
     @property
     def extra_state_attributes(self) -> dict:
         attrs = super().extra_state_attributes
-        mode = self.runtime.entry.options.get(CONF_MODE, MODE_SELECT)
+        mode = normalize_mode(self.runtime.entry.options.get(CONF_MODE, MODE_SELECT))
         attrs.update(
             {
                 "monitored_speakers": self._speakers,

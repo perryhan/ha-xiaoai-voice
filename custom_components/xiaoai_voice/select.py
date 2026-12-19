@@ -1,7 +1,7 @@
-"""模式开关：observe / select / all。
+"""模式开关：选择性接管 / 全部接管 / 静默接管。
 
 在界面上就是一个下拉框，改完立即写回配置条目并重载集成，
-等于"选择接管"的开关，不需要重启 Home Assistant。
+不需要重启 Home Assistant。旧条目的 observe 读取时归一为 silent。
 """
 
 from __future__ import annotations
@@ -11,7 +11,16 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_MODE, DOMAIN, MODE_LABELS, MODE_SELECT, MODE_UI_LABELS, MODES, speaker_labels
+from .const import (
+    CONF_MODE,
+    DOMAIN,
+    MODE_LABELS,
+    MODE_SELECT,
+    MODE_UI_LABELS,
+    MODES,
+    normalize_mode,
+    speaker_labels,
+)
 from . import XiaoaiRuntime
 
 
@@ -42,8 +51,8 @@ class ModeSelect(SelectEntity):
 
     @property
     def current_option(self) -> str:
-        mode = self.runtime.entry.options.get(CONF_MODE, MODE_SELECT)
-        return MODE_UI_LABELS.get(mode, MODE_UI_LABELS[MODE_SELECT])
+        mode = normalize_mode(self.runtime.entry.options.get(CONF_MODE, MODE_SELECT))
+        return MODE_UI_LABELS[mode]
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -54,7 +63,7 @@ class ModeSelect(SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         if option in MODES:
-            mode = option
+            mode = normalize_mode(option)
         elif option in MODE_UI_LABELS.values():
             mode = next(m for m, label in MODE_UI_LABELS.items() if label == option)
         else:
