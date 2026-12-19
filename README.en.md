@@ -47,9 +47,9 @@ Choose one of three modes in **Settings → Devices & services → Xiaoai Voice 
 
 In the same dialog you can pick which Xiaoai speaker should speak the replies and which speakers it should listen to. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
 
-### Sidebar control panel (0.5.0+)
+### Dashboard control card (0.6.0+)
 
-After restarting Home Assistant, **小爱语音桥** appears in the left sidebar. It has three independently collapsible sections (their open/closed state is remembered):
+After restarting Home Assistant the integration no longer adds a sidebar entry. The card registers automatically: edit any dashboard → **Add card** → search for **小爱语音桥** (or select its preview), then save the dashboard. It has three independently collapsible sections (their open/closed state is remembered) and can be placed on any dashboard view:
 
 - **Listen and reply**: the checkboxes choose which online speakers to listen to; the radio buttons choose which one speaks the replies. They are independent — for example, listen only to the living-room Sound Pro but reply through Xiaoai Play Enhanced. The replying speaker does not have to be in the listening list. By default every online speaker listens and the first online speaker replies. Only the selected listening speakers are polled.
 - **Mode**: a Chinese radio choice for Selective takeover, Full takeover or Silent takeover. Silent takeover still recognises and executes commands — it just does not speak a reply.
@@ -57,7 +57,7 @@ After restarting Home Assistant, **小爱语音桥** appears in the left sidebar
 
 Speaker tests and spoken replies choose the correct Mi Home Play Text action for the hardware model: Xiaomi Sound Pro (`L17A`) uses service 7 and Xiaoai Speaker Play Enhanced (`L05C`) uses service 5 (fixed in 0.5.3). Cloud acceptance is followed by a check of the device's execution result; if the device rejects the action, the fallback channel is tried, and a failure is reported honestly instead of showing a false success.
 
-After changing the listening speakers, reply speaker or mode, click **保存并应用** in the sticky footer. Wait for the reload confirmation.
+After changing the listening speakers, reply speaker or mode, click **保存并应用** at the bottom of the card. Wait for the reload confirmation. Settings saved from the 0.5.x sidebar are kept and take effect without reconfiguration.
 
 A service `xiaoai_voice.say` is also provided so automations can make the speaker announce a piece of text.
 
@@ -76,7 +76,7 @@ It tries to stop the native answer through a Xiaomi cloud call and then asks the
 Every phrase is matched against the names and aliases in the Home Assistant entity registry (only light, switch, cover, fan and climate domains are handled). Rename an entity or add an alias in HA and the integration picks it up — nothing is hard-coded.
 
 **How often does it poll?**
-By default all listening speakers share a budget of about 10 lightweight conversation-history requests per second, and only the speakers checked in the sidebar are polled. The budget is shared fairly: **with a single speaker, it gets the whole budget and responds fastest**; with several speakers, each one is polled less often, but total requests do not grow with the speaker count. The sidebar shows the estimated polling period for the current selection. If one speaker times out, fails or is rate-limited, **only that speaker backs off independently** (0.5, 1, 2, 4, up to 5 seconds), while healthy speakers keep polling. If the cloud explicitly returns `Retry-After`, that delay is respected up to 60 seconds. A failed speaker returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
+By default all listening speakers share a budget of about 10 lightweight conversation-history requests per second, and only the speakers selected in the control card are polled. The budget is shared fairly: **with a single speaker, it gets the whole budget and responds fastest**; with several speakers, each one is polled less often, but total requests do not grow with the speaker count. The card shows the estimated polling period for the current selection. If one speaker times out, fails or is rate-limited, **only that speaker backs off independently** (0.5, 1, 2, 4, up to 5 seconds), while healthy speakers keep polling. If the cloud explicitly returns `Retry-After`, that delay is respected up to 60 seconds. A failed speaker returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
 
 **Will restarting Home Assistant re-run old commands?**
 No. Since 0.4.6, every startup or reload treats existing conversation history as a read-only baseline and never executes it; only commands that appear afterward are handled. Late-arriving records from before the restart are also rejected by timestamp. If you are on 0.4.5 or older, restarting or saving integration options may re-run recent history commands — please upgrade to 0.4.6.

@@ -213,10 +213,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     voice_panel.async_register_websocket(hass)
     try:
-        await voice_panel.async_register_panel(hass)
+        await voice_panel.async_register_frontend(hass)
     except Exception:  # noqa: BLE001
-        # 面板脚本或前端注册异常不应拖垮已经就绪的语音轮询/服务。
-        _LOGGER.exception("注册小爱语音桥侧边栏面板失败（语音桥本体仍会继续工作）")
+        # 卡片脚本或前端注册异常不应拖垮已经就绪的语音轮询/服务。
+        _LOGGER.exception("注册小爱语音桥仪表盘卡片失败（语音桥本体仍会继续工作）")
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
     _LOGGER.info(

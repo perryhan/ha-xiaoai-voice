@@ -1,4 +1,7 @@
-"""小爱语音桥的侧边栏控制面板与 WebSocket 命令。"""
+"""小爱语音桥仪表盘卡片的后端与 WebSocket 命令。
+
+模块文件名保留为 panel.py，兼容既有部署和测试引用；它不再注册侧边栏入口。
+"""
 
 from __future__ import annotations
 
@@ -9,7 +12,8 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.components import panel_custom, websocket_api
+from homeassistant.components import websocket_api
+from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
@@ -31,14 +35,11 @@ from .panel_logic import (
 
 _LOGGER = logging.getLogger(__name__)
 
-PANEL_URL_PATH = "xiaoai-voice"
-PANEL_STATIC_PATH = f"/api/{DOMAIN}/panel.js"
-PANEL_WEBCOMPONENT = "xiaoai-voice-panel"
-PANEL_JS = Path(__file__).with_name("frontend") / "xiaoai-voice-panel.js"
-PANEL_TITLE = NAME
-PANEL_ICON = "mdi:account-voice"
+CARD_STATIC_PATH = f"/api/{DOMAIN}/card.js"
+CARD_ELEMENT = "xiaoai-voice-card"
+CARD_JS = Path(__file__).with_name("frontend") / "xiaoai-voice-card.js"
 _WS_KEY = f"{DOMAIN}_websocket_registered"
-_PANEL_KEY = f"{DOMAIN}_panel_registered"
+_CARD_KEY = f"{DOMAIN}_frontend_card_registered"
 
 
 def _load_version() -> str:
@@ -234,7 +235,7 @@ async def websocket_test_speaker(
 
 
 def async_register_websocket(hass: HomeAssistant) -> None:
-    """注册面板命令；HA 不要求把 websocket_api 写进 manifest 依赖。"""
+    """注册卡片命令；HA 不要求把 websocket_api 写进 manifest 依赖。"""
     if hass.data.get(_WS_KEY):
         return
     for command in (
@@ -246,25 +247,25 @@ def async_register_websocket(hass: HomeAssistant) -> None:
     hass.data[_WS_KEY] = True
 
 
-async def async_register_panel(hass: HomeAssistant) -> None:
-    """挂载脚本并添加侧边栏入口；每次 HA 进程只注册一次。"""
-    if hass.data.get(_PANEL_KEY):
+async def async_register_frontend(hass: HomeAssistant) -> None:
+    """挂载卡片模块供仪表盘加载；不添加侧边栏入口，每个 HA 进程注册一次。"""
+    if hass.data.get(_CARD_KEY):
         return
-    if not PANEL_JS.is_file():
-        raise FileNotFoundError(f"找不到面板脚本：{PANEL_JS}")
-    await hass.http.async_register_static_paths(
-        [StaticPathConfig(PANEL_STATIC_PATH, str(PANEL_JS), False)]
+    if not CARD_JS.is_file():
+        raise FileNotFoundError(f"找不到卡片脚本：{CARD_JS}")
+    # 先占位，避免多个配置条目同时 setup 时重复注册同一静态路径。
+    hass.data[_CARD_KEY] = True
+    try:
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(CARD_STATIC_PATH, str(CARD_JS), False)]
+        )
+        # 官方前端模块加载入口：模块只提供 Web Component，不创建侧边栏面板。
+        add_extra_js_url(hass, f"{CARD_STATIC_PATH}?v={VERSION or '0'}")
+    except Exception:
+        hass.data.pop(_CARD_KEY, None)
+        raise
+    _LOGGER.info(
+        "小爱语音桥仪表盘卡片脚本已注册：%s (v%s)",
+        CARD_ELEMENT,
+        VERSION,
     )
-    await panel_custom.async_register_panel(
-        hass,
-        webcomponent_name=PANEL_WEBCOMPONENT,
-        frontend_url_path=PANEL_URL_PATH,
-        module_url=f"{PANEL_STATIC_PATH}?v={VERSION}",
-        sidebar_title=PANEL_TITLE,
-        sidebar_icon=PANEL_ICON,
-        require_admin=True,
-        embed_iframe=False,
-        config={"version": VERSION},
-    )
-    hass.data[_PANEL_KEY] = True
-    _LOGGER.info("小爱语音桥侧边栏面板已注册：%s (%s)", PANEL_TITLE, PANEL_URL_PATH)

@@ -7,7 +7,7 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/perryhan/ha-xiaoai-voice/issues",
-  "dependencies": ["frontend", "http", "panel_custom"],
+  "dependencies": ["frontend", "http"],
   "requirements": [],
-  "version": "0.5.3"
+  "version": "0.6.0"
 }

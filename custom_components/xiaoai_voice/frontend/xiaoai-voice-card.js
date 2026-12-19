@@ -44,10 +44,11 @@ function friendlyError(err) {
   return "操作失败，请稍后重试。";
 }
 
-class XiaoaiVoicePanel extends HTMLElement {
+class XiaoaiVoiceCard extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
+    this._config = null;
     this._hass = null;
     this._connected = false;
     this._started = false;
@@ -75,6 +76,29 @@ class XiaoaiVoicePanel extends HTMLElement {
     }
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
     this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
+  }
+
+  setConfig(config) {
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("小爱语音桥卡片不需要配置项，请使用空配置 {}。");
+    }
+    this._config = { ...config };
+  }
+
+  static getStubConfig() {
+    return {};
+  }
+
+  static getConfigForm() {
+    return { schema: [] };
+  }
+
+  getCardSize() {
+    return 18;
+  }
+
+  getGridOptions() {
+    return { columns: 12, rows: "auto", min_columns: 6 };
   }
 
   set hass(value) {
@@ -405,7 +429,7 @@ class XiaoaiVoicePanel extends HTMLElement {
       body = this._renderEntry(entry, draft);
     }
 
-    sr.innerHTML = `<style>${STYLES}</style><div class="page">${body}</div>`;
+    sr.innerHTML = `<style>${STYLES}</style><ha-card><div class="card-body">${body}</div></ha-card>`;
     for (const details of sr.querySelectorAll("details[data-section]")) {
       details.addEventListener("toggle", () => {
         this._open[details.dataset.section] = details.open;
@@ -476,6 +500,7 @@ class XiaoaiVoicePanel extends HTMLElement {
         </div>
       </header>
 
+      <div class="content">
       <div class="toolbar">
         <span class="toolbar-hint">点每个标题可以单独展开或收起</span>
         <button class="text-btn" data-action="expand-all">展开全部</button>
@@ -576,6 +601,7 @@ class XiaoaiVoicePanel extends HTMLElement {
           <button class="btn primary" data-action="save" ${canSave ? "" : "disabled"}>${this._saving ? "保存中…" : "保存并应用"}</button>
         </div>
       </footer>
+      </div>
     `;
   }
 
@@ -676,26 +702,23 @@ function spkMeta(spk) {
 const STYLES = `
   :host {
     display: block;
-    min-height: 100vh;
     color: var(--primary-text-color, #1f2937);
-    background: var(--primary-background-color, #f5f7fb);
     font-family: var(--paper-font-body1_-_font-family, "Roboto", "Noto Sans SC", "Microsoft YaHei", sans-serif);
   }
+  ha-card { overflow: hidden; }
+  .card-body { display: block; }
   * { box-sizing: border-box; }
   button, select { font: inherit; }
   button { color: inherit; }
-  .page {
-    max-width: 960px;
-    margin: 0 auto;
-    padding: 24px 18px 100px;
-  }
+  .content { padding: 0 18px 18px; }
   .hero {
     background: var(--card-background-color, #fff);
     background: linear-gradient(135deg, color-mix(in srgb, var(--primary-color, #03a9f4) 13%, var(--card-background-color, #fff)), var(--card-background-color, #fff) 64%);
-    border: 1px solid var(--divider-color, #e5e7eb);
-    border-radius: 18px;
+    border: 0;
+    border-bottom: 1px solid var(--divider-color, #e5e7eb);
+    border-radius: 0;
     padding: 22px;
-    box-shadow: 0 8px 24px rgba(15, 23, 42, .06);
+    box-shadow: none;
   }
   .hero-main { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .hero-icon {
@@ -850,15 +873,15 @@ const STYLES = `
   .notice.err { color: var(--error-color, #b71c1c); background: color-mix(in srgb, var(--error-color, #d32f2f) 9%, transparent); }
   .notice.warn { color: #8a5200; background: rgba(221, 138, 36, .13); }
   .save-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .state-card { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e5e7eb); border-radius: 16px; padding: 34px 22px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .state-card { padding: 34px 22px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
   .state-card p { margin: 0; color: var(--secondary-text-color, #6b7280); font-size: 13px; line-height: 1.7; max-width: 480px; }
   .link-btn { margin-top: 3px; }
   .spinner { width: 26px; height: 26px; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--primary-color, #03a9f4) 20%, transparent); border-top-color: var(--primary-color, #03a9f4); animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes pulse { from { opacity: .4; } to { opacity: 1; } }
   @media (max-width: 620px) {
-    .page { padding: 13px 11px 92px; }
-    .hero { padding: 16px; border-radius: 15px; }
+    .content { padding: 0 11px 13px; }
+    .hero { padding: 16px; }
     h1 { font-size: 22px; }
     summary { padding: 13px 12px; gap: 9px; }
     .summary-meta { display: none; }
@@ -874,6 +897,16 @@ const STYLES = `
   }
 `;
 
-if (!customElements.get("xiaoai-voice-panel")) {
-  customElements.define("xiaoai-voice-panel", XiaoaiVoicePanel);
+if (!customElements.get("xiaoai-voice-card")) {
+  customElements.define("xiaoai-voice-card", XiaoaiVoiceCard);
+}
+window.customCards = window.customCards || [];
+if (!window.customCards.some((card) => card.type === "xiaoai-voice-card")) {
+  window.customCards.push({
+    type: "xiaoai-voice-card",
+    name: "小爱语音桥",
+    description: "在仪表盘卡片里选择听哪台、用哪台回话、工作模式，并可逐台试音。",
+    preview: true,
+    documentationURL: "https://github.com/perryhan/ha-xiaoai-voice",
+  });
 }

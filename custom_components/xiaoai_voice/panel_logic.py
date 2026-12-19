@@ -1,4 +1,4 @@
-"""侧边栏控制面板：纯逻辑部分（不依赖 Home Assistant 运行时）。"""
+"""仪表盘控制卡片的纯逻辑部分（不依赖 Home Assistant 运行时）。"""
 
 from __future__ import annotations
 
