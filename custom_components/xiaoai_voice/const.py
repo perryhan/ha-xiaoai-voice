@@ -27,6 +27,30 @@ MODE_LABELS = {
     MODE_SELECT: "只回应点名的设备（推荐）：说到家里的灯/开关等才接管",
     MODE_ALL: "接管所有指令：包括音乐、闹钟等，都会由 Home Assistant 回答",
 }
+# 设备页上下拉框直接显示的短标签；配置条目里仍保存 observe/select/all 原值。
+MODE_UI_LABELS = {
+    MODE_OBSERVE: "只听不做（只记录）",
+    MODE_SELECT: "只回应点名的设备（推荐）",
+    MODE_ALL: "接管所有指令",
+}
+
+
+def speaker_labels(speakers: list[dict]) -> list[str]:
+    """给界面用的音箱名；同名设备加序号，避免两台 Sound Pro 看起来一样。"""
+    totals: dict[str, int] = {}
+    for speaker in speakers:
+        name = str(speaker.get("name") or speaker.get("uuid") or "未命名音箱")
+        totals[name] = totals.get(name, 0) + 1
+    seen: dict[str, int] = {}
+    labels = []
+    for speaker in speakers:
+        name = str(speaker.get("name") or speaker.get("uuid") or "未命名音箱")
+        if totals.get(name, 1) > 1:
+            seen[name] = seen.get(name, 0) + 1
+            labels.append(f"{name}（第{seen[name]}台）")
+        else:
+            labels.append(name)
+    return labels
 
 DEFAULT_INTERVAL = 0.1
 MIN_INTERVAL = 0.05

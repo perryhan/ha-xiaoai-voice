@@ -51,6 +51,7 @@ from .const import (
     MODE_LABELS,
     MODE_SELECT,
     MODES,
+    speaker_labels,
 )
 from .xiaomi import api
 
@@ -399,6 +400,7 @@ class XiaoaiVoiceOptionsFlow(config_entries.OptionsFlow):
 
         current = {**{CONF_MODE: MODE_SELECT, CONF_REPLY_DID: ""}, **self._entry.options}
         speakers = self._entry.data.get(CONF_SPEAKERS) or []
+        labels = speaker_labels(speakers)
         mode_options = [SelectOptionDict(value=m, label=MODE_LABELS[m]) for m in MODES]
         return self.async_show_form(
             step_id="init",
@@ -418,10 +420,8 @@ class XiaoaiVoiceOptionsFlow(config_entries.OptionsFlow):
                     ): SelectSelector(
                         SelectSelectorConfig(
                             options=[
-                                SelectOptionDict(
-                                    value=s["uuid"], label=s.get("name") or s["uuid"]
-                                )
-                                for s in speakers
+                                SelectOptionDict(value=s["uuid"], label=label)
+                                for s, label in zip(speakers, labels)
                             ],
                             mode=SelectSelectorMode.DROPDOWN,
                         )

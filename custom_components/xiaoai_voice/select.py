@@ -11,7 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_MODE, DOMAIN, MODE_LABELS, MODE_SELECT, MODES
+from .const import CONF_MODE, DOMAIN, MODE_LABELS, MODE_SELECT, MODE_UI_LABELS, MODES, speaker_labels
 from . import XiaoaiRuntime
 
 
@@ -31,7 +31,8 @@ class ModeSelect(SelectEntity):
     def __init__(self, runtime: XiaoaiRuntime) -> None:
         self.runtime = runtime
         self._attr_unique_id = f"{runtime.entry.entry_id}_mode"
-        self._attr_options = list(MODES)
+        # 设备页下拉框直接显示中文标签，而不是 observe / select / all。
+        self._attr_options = list(MODE_UI_LABELS.values())
         self._attr_device_info = {
             "identifiers": {(DOMAIN, runtime.entry.entry_id)},
             "name": "小爱语音桥",
@@ -41,18 +42,23 @@ class ModeSelect(SelectEntity):
 
     @property
     def current_option(self) -> str:
-        return self.runtime.entry.options.get(CONF_MODE, MODE_SELECT)
+        mode = self.runtime.entry.options.get(CONF_MODE, MODE_SELECT)
+        return MODE_UI_LABELS.get(mode, MODE_UI_LABELS[MODE_SELECT])
 
     @property
     def extra_state_attributes(self) -> dict:
         return {
             "labels": MODE_LABELS,
-            "speakers": [s.get("name") for s in self.runtime.speakers],
+            "speakers": speaker_labels(self.runtime.speakers),
         }
 
     async def async_select_option(self, option: str) -> None:
-        if option not in MODES:
+        if option in MODES:
+            mode = option
+        elif option in MODE_UI_LABELS.values():
+            mode = next(m for m, label in MODE_UI_LABELS.items() if label == option)
+        else:
             raise ValueError(f"不支持的模式: {option}")
-        options = {**self.runtime.entry.options, CONF_MODE: option}
+        options = {**self.runtime.entry.options, CONF_MODE: mode}
         # 只写选项：条目上的 update 监听器会负责重载，这里再调一次会双载
         self.hass.config_entries.async_update_entry(self.runtime.entry, options=options)

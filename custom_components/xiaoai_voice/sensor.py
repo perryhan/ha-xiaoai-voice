@@ -9,7 +9,15 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_MODE, CONF_SPEAKERS, DOMAIN
+from .const import (
+    CONF_MODE,
+    CONF_REPLY_DID,
+    CONF_SPEAKERS,
+    DOMAIN,
+    MODE_SELECT,
+    MODE_UI_LABELS,
+    speaker_labels,
+)
 from . import XiaoaiRuntime
 
 
@@ -19,6 +27,7 @@ async def async_setup_entry(
     runtime: XiaoaiRuntime = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [
+            SpeakerCountSensor(runtime),
             HeardCountSensor(runtime),
             LastTextSensor(runtime),
             TokenAgeSensor(runtime),
@@ -52,7 +61,22 @@ class _Base(SensorEntity):
 
     @property
     def _speakers(self) -> list[str]:
-        return [s.get("name") or s.get("uuid", "") for s in self.runtime.speakers]
+        return speaker_labels(self.runtime.speakers)
+
+    @property
+    def _reply_speaker(self) -> str:
+        speakers = self.runtime.speakers
+        want = str(
+            self.runtime.entry.options.get(CONF_REPLY_DID)
+            or self.runtime.entry.data.get(CONF_REPLY_DID)
+            or ""
+        ).strip()
+        if not want:
+            return "跟随发起指令的音箱"
+        for speaker, label in zip(speakers, self._speakers):
+            if want in (str(speaker.get("uuid") or ""), str(speaker.get("miot") or "")):
+                return label
+        return "跟随发起指令的音箱"
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -61,9 +85,40 @@ class _Base(SensorEntity):
             "mode": self.runtime.entry.options.get(CONF_MODE),
             "commands": self.runtime.command_count,
             "configured": [
-                s.get("name") or s.get("uuid") for s in self.runtime.entry.data.get(CONF_SPEAKERS, [])
+                label
+                for label in speaker_labels(self.runtime.entry.data.get(CONF_SPEAKERS, []))
             ],
+            "reply_speaker": self._reply_speaker,
         }
+
+
+class SpeakerCountSensor(_Base):
+    """概览：当前在线并被接管的音箱数量、名称和负责回话的那一台。"""
+
+    _attr_icon = "mdi:speaker-multiple"
+    _attr_native_unit_of_measurement = "台"
+
+    def __init__(self, runtime) -> None:
+        super().__init__(runtime)
+        self._attr_unique_id = f"{runtime.entry.entry_id}_speakers"
+        self._attr_name = "接管音箱"
+
+    @property
+    def native_value(self):
+        return len(self.runtime.speakers)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        attrs = super().extra_state_attributes
+        mode = self.runtime.entry.options.get(CONF_MODE, MODE_SELECT)
+        attrs.update(
+            {
+                "monitored_speakers": self._speakers,
+                "reply_speaker": self._reply_speaker,
+                "mode_label": MODE_UI_LABELS.get(mode, mode),
+            }
+        )
+        return attrs
 
 
 class HeardCountSensor(_Base):
