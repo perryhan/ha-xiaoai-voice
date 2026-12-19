@@ -398,7 +398,13 @@ class MinaClient:
     def __init__(self, mini: MiniSession) -> None:
         self._mini = mini
 
-    async def _get(self, url: str, params: dict | None = None, cookies: dict | None = None):
+    async def _get(
+        self,
+        url: str,
+        params: dict | None = None,
+        cookies: dict | None = None,
+        form: dict | None = None,
+    ):
         token = await self._mini.ensure("micoapi", max_age=0)
         cookie = {"userId": self._mini.user_id, "serviceToken": token}
         if cookies:
@@ -407,20 +413,22 @@ class MinaClient:
             "User-Agent": UA,
             "Cookie": "; ".join(f"{k}={v}" for k, v in cookie.items()),
         }
+
+        def _request():
+            if form is None:
+                return self._mini.session.get(url, params=params, headers=headers)
+            return self._mini.session.post(url, params=params, data=form, headers=headers)
+
         async with asyncio.timeout(10):
-            async with self._mini.session.get(
-                url, params=params, headers=headers
-            ) as resp:
+            async with _request() as resp:
                 text = await resp.text()
                 if resp.status == 401:
                     token = await self._mini.ensure("micoapi", force=True)
                     headers["Cookie"] = (
-                        f"userId={self._mini.user_id}; serviceToken={token}; "
-                        + "; ".join(f"{k}={v}" for k, v in (cookies or {}).items())
+                        f"userId={self._mini.user_id}; serviceToken={token}"
+                        + "".join(f"; {k}={v}" for k, v in (cookies or {}).items())
                     )
-                    async with self._mini.session.get(
-                        url, params=params, headers=headers
-                    ) as retry:
+                    async with _request() as retry:
                         return retry.status, await retry.text()
                 return resp.status, text
 
@@ -478,17 +486,26 @@ class MinaClient:
             f"{_b('mina')}/remote/ubus",
             params=params,
             cookies={"deviceId": device_uuid},
+            # 实测：ubus 的 message 必须作为表单字段 POST，GET 会 HTTP 400。
+            form={"message": json.dumps(message, ensure_ascii=False, separators=(",", ":"))},
         )
+        if status != 200:
+            return {"code": -1, "message": f"HTTP {status}: {text[:200]}"}
         try:
             data = json.loads(text)
         except ValueError:
             return {"code": -1, "message": text[:200]}
+        if not isinstance(data, dict):
+            return {"code": -1, "message": str(data)[:200]}
         inner = data.get("data")
         if isinstance(inner, str):
             try:
-                data["data"] = json.loads(inner)
+                inner = json.loads(inner)
             except ValueError:
-                pass
+                return {"code": -1, "message": inner[:200]}
+        if not isinstance(inner, dict):
+            inner = {}
+        data["data"] = inner
         return data
 
     async def play_status(self, device_uuid: str) -> dict | None:

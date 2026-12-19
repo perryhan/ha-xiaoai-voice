@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.4.3
+
+- 修复音箱掐断、播放状态读取和语音回话在真实设备上报 `AttributeError: 'str' object has no attribute 'get'`：MiNA 的 `remote/ubus` 现在按接口要求用表单 `message=<JSON>` POST（原先误用 GET 导致 HTTP 400，响应无法解析成字典）。
+- 对异常响应做类型兜底，避免后台任务抛出未捕获异常。
+
 ## 0.4.2
 
 - 修复扫码登录后条目停在重试状态：长轮询现在等到手机真正确认（返回最终 `location`）才换 token。
