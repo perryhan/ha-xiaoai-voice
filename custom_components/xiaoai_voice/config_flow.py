@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 
 import aiohttp
 import voluptuous as vol
@@ -134,6 +135,8 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "pass_token": str(raw.get("passToken") or ""),
             "ssecurity": str(raw.get("ssecurity") or ""),
             "c_user_id": str(raw.get("cUserId") or ""),
+            "location": str(raw.get("location") or ""),
+            "device_id": api._rand_device_id(),
         }
 
     async def _publish_qr(self, png: bytes, _url: str = "") -> None:
@@ -177,14 +180,32 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # 换 token
         session = async_get_clientsession(self.hass)
+        device_id = self._who.get("device_id") or api._rand_device_id()
+        direct = None
         try:
-            tokens = await api.service_token(
+            direct = await api.token_from_location(
                 session,
+                self._who.get("location") or "",
                 user_id=self._who["user_id"],
                 pass_token=self._who["pass_token"],
-                device_id=api._rand_device_id(),
-                sid="micoapi",
+                device_id=device_id,
             )
+            if direct:
+                tokens = {
+                    "service_token": direct,
+                    "ssecurity": self._who.get("ssecurity") or "",
+                    "user_id": self._who["user_id"],
+                }
+            else:
+                # location 缺字段/过期时的兼容路径。注意这一步会消耗 passToken；
+                # 正常新流程都应走上面的直接跟随，才能再换到 xiaomiio token。
+                tokens = await api.service_token(
+                    session,
+                    user_id=self._who["user_id"],
+                    pass_token=self._who["pass_token"],
+                    device_id=device_id,
+                    sid="micoapi",
+                )
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("换取 token 失败: %s", err)
             self._task = None
@@ -194,7 +215,9 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_show_progress_done(next_step_id="retry")
 
         self._who.update(tokens)
-        self._who["device_id"] = api._rand_device_id()
+        # 后续续期必须沿用首次换 token 时的 deviceId，不能另生成一个
+        self._who["device_id"] = device_id
+        self._who["_mina_via_location"] = bool(direct)
         return self.async_show_progress_done(next_step_id="finish")
 
     # ---------- 失败重试 ----------
@@ -266,6 +289,7 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # ---------- 自动完成：接管账号下所有小爱音箱 ----------
     async def async_step_finish(self, user_input=None) -> FlowResult:
         session = async_get_clientsession(self.hass)
+        now = time.time()
         mini = api.MiniSession(
             session,
             user_id=str(self._who["user_id"]),
@@ -273,7 +297,9 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             device_id=self._who["device_id"],
             ssecurity=self._who["ssecurity"],
             mina_token=self._who["service_token"],
-            mina_saved=0,
+            # 这个 token 是刚刚换到的，时间戳必须一并保存；写成 0 会让
+            # 首次加载立刻判成过期并重新 serviceLogin。
+            mina_saved=now,
             miot_token="",
             miot_saved=0,
         )
@@ -298,17 +324,19 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         ]
         await self.async_set_unique_id(str(self._who["user_id"]))
         self._abort_if_unique_id_configured()
+        now = time.time()
         return self.async_create_entry(
             title=f"小爱语音桥 · {self._who['user_id']}",
             data={
                 CONF_USER_ID: str(self._who["user_id"]),
                 CONF_PASS_TOKEN: self._who["pass_token"],
                 CONF_DEVICE_ID: self._who["device_id"],
-                CONF_SSECURITY: self._who["ssecurity"],
-                CONF_MINA_TOKEN: self._who["service_token"],
-                CONF_MINA_SAVED: 0,
-                CONF_MIOT_TOKEN: "",
-                CONF_MIOT_SAVED: 0,
+                CONF_SSECURITY: mini.ssecurity,
+                CONF_MINA_TOKEN: mini.mina_token,
+                CONF_MINA_SAVED: mini.mina_saved or now,
+                # _match_miot 可能已经换到小米云 token，不能把它丢掉
+                CONF_MIOT_TOKEN: mini.miot_token,
+                CONF_MIOT_SAVED: mini.miot_saved if mini.miot_token else 0,
                 CONF_SPEAKERS: speakers,
                 CONF_REPLY_DID: speakers[0]["uuid"],
             },

@@ -47,6 +47,14 @@ _LOGIN_UA = (
     "MK/aVBob25lMTcsMg== DEVT/aVBob25l DEVS/aU9T BRA/QXBwbGU= L/zh_CN"
 )
 
+# 与生产桥接 refresh_sid() 一致的米家 Android UA。passToken 换 serviceToken
+# 时必须使用这套客户端标识；桌面浏览器 UA 虽然偶尔也能换到第一份 token，
+# 但随后 passToken 会立刻失效（70016），导致第二个 sid 换不到。
+_SERVICE_UA = (
+    "Android-7.1.1-1.0.0-ONEPLUS A3010-136-80548f4f0a2b3c4d-APP/"
+    "xiaom.smarthome APPV/62830"
+)
+
 
 class PasswordLoginError(Exception):
     """账号密码登录失败；reason 用于配置流程的本地化错误提示。"""
@@ -125,7 +133,11 @@ class QRLogin:
                     data = json.loads(_strip(await resp.text()))
             except (TimeoutError, aiohttp.ClientError):
                 continue
-            if data.get("code") == 0 and data.get("passToken"):
+            # 手机刚扫到码时轮询接口就可能先返回 userId/passToken，但此时
+            # 用户还没在手机上点「确认登录」，立刻拿它换 token 会失败。
+            # 旧桥接一直以出现 location 作为“已确认、可以换 token”的信号；
+            # 这里必须等同一个最终状态，否则会把一次扫码浪费在中间态上。
+            if data.get("location") and data.get("passToken"):
                 return data
             await asyncio.sleep(1.0)
         raise TimeoutError("二维码超时，请重新生成")
@@ -225,7 +237,7 @@ async def service_token(
     """用 passToken 换 serviceToken（同时得到 ssecurity）。"""
     url = f"{_b('account')}/pass/serviceLogin?sid={sid}&_json=true"
     headers = {
-        "User-Agent": UA,
+        "User-Agent": _SERVICE_UA,
         "Cookie": (
             f"deviceId={device_id}; sdkVersion=3.9; userId={user_id}; "
             f"passToken={pass_token}"
@@ -249,6 +261,47 @@ async def service_token(
     if not token:
         raise RuntimeError("302 链里没有 serviceToken")
     return {"service_token": token, "ssecurity": ssecurity, "user_id": user_id}
+
+
+async def token_from_location(
+    session: aiohttp.ClientSession,
+    location: str,
+    *,
+    user_id: str,
+    pass_token: str,
+    device_id: str,
+) -> str | None:
+    """直接用扫码最终态里的 location 换第一份 serviceToken。
+
+    旧桥接验证过的路径：手机确认登录后的 location 本身已经带授权信息，
+    只需跟随 302 收集 Set-Cookie，不需要再调用 serviceLogin(passToken)。
+    这样可以保留一次性扫码得到的 passToken，用于随后换 xiaomiio（米家）token。
+    返回 None 时由调用方回退到 serviceLogin(passToken) 路径。
+    """
+    if not location or not location.startswith("http"):
+        return None
+    cookie = f"deviceId={device_id}; sdkVersion=3.9; userId={user_id}; passToken={pass_token}"
+    hdrs = {"User-Agent": _SERVICE_UA, "Cookie": cookie}
+    url = location
+    try:
+        for _ in range(8):
+            async with asyncio.timeout(20):
+                async with session.get(url, headers=hdrs, allow_redirects=False) as resp:
+                    for raw in resp.headers.getall("Set-Cookie", []):
+                        for piece in raw.split(";"):
+                            name, _, value = piece.strip().partition("=")
+                            if name == "serviceToken" and value:
+                                return value
+                    if resp.status in (301, 302, 303, 307, 308):
+                        nxt = resp.headers.get("Location")
+                        if not nxt:
+                            return None
+                        url = nxt
+                        continue
+                    return None
+    except (TimeoutError, aiohttp.ClientError):
+        return None
+    return None
 
 
 async def _follow_for_token(
