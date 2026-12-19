@@ -11,13 +11,22 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 
 > Unofficial: this integration talks to Xiaomi cloud endpoints that are not publicly documented. It is a personal hobby project, not affiliated with Xiaomi or Home Assistant. The endpoints may change or break at any time.
 
-## Installation (HACS custom repository)
+## Installation
+
+### Home Assistant 2026.12 and newer (built-in Marketplace)
+
+1. Open **Marketplace → Browse → Add from GitHub link** (top right) and paste `https://github.com/perryhan/ha-xiaoai-voice`.
+2. The first time you use Marketplace you must accept the risk notice. Adding a custom repository also requires connecting GitHub as prompted (open `https://github.com/login/device`, enter the one-time code and authorize). This is a requirement of Home Assistant's official Marketplace; it only reads public information and never gives this integration access to your GitHub account.
+3. Find **Xiaoai Voice (小爱语音桥)** in the list, install it and restart Home Assistant.
+4. **Settings → Devices & services → Add integration → Xiaoai Voice**. Scan the QR code shown in the dialog with the 「小爱音箱」 app or your phone camera, confirm the login on your phone, then press **Submit** in the dialog (you may press it before scanning; HA will wait for the scan and continue automatically).
+
+> This repository is not in the Marketplace default catalog yet, so for now use the **Add from GitHub link** custom-repository entry.
+
+### Older Home Assistant releases (HACS custom repository)
 
 1. In HACS → **Integrations** → top-right **⋮ → Custom repositories** → paste `https://github.com/perryhan/ha-xiaoai-voice`, category **Integration** → Add.
 2. Search for **Xiaoai Voice / 小爱语音桥** in HACS, install it and restart Home Assistant.
-3. **Settings → Devices & services → Add integration → Xiaoai Voice**. Scan the QR code shown in the dialog with the 「小爱音箱」 app or your phone camera, confirm the login on your phone, then press **Submit** in the dialog (you may press it before scanning; HA will wait for the scan and continue automatically).
-
-> Not in the HACS default store yet — install it as a custom repository for now.
+3. Add the integration and scan the QR code as described in step 4 above.
 
 ## Usage
 
@@ -58,12 +67,15 @@ No. Tokens are never logged, and the repository contains no account, key or devi
 **Does it need an add-on or an external service?**
 No. The integration runs inside the Home Assistant process; it only needs outbound access to Xiaomi cloud.
 
+**Why does adding a custom repository ask me to connect GitHub?**
+Home Assistant's built-in Marketplace only needs the GitHub connection to add custom repositories and fetch their updates; browsing and installing from the default catalog works without GitHub. If you are on an older release, HACS' **Custom repositories** flow is the alternative.
+
 **Can it work completely offline / locally?**
 No, it relies on Xiaomi's cloud conversation records and TTS.
 
 ## Uninstall
 
-Remove it in HACS, or delete the Xiaomi Voice integration entry in Devices & services and restart. No background service is left behind.
+Remove it in Marketplace / HACS, or delete the Xiaoai Voice integration entry in Devices & services and restart. No background service is left behind.
 
 ## License
 
