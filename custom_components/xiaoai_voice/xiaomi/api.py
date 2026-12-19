@@ -7,8 +7,11 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import aiohttp
@@ -34,11 +37,45 @@ def _b(key: str) -> str:
 __all__ = [
     "QRLogin",
     "PasswordLoginError",
+    "ConversationError",
     "password_login",
     "MiniSession",
     "MinaClient",
     "MiotClient",
 ]
+
+
+class ConversationError(RuntimeError):
+    """读取对话记录失败；HTTP 429 时带上服务端要求的最短等待时间。"""
+
+    def __init__(
+        self, message: str, *, status: int | None = None, retry_after: float | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(raw: object) -> float | None:
+    """解析 Retry-After 的秒数或 HTTP 日期；只接受有限非负数，封顶 60 秒。"""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        seconds = moment.timestamp() - time.time()
+    if not math.isfinite(seconds):
+        return None
+    return min(60.0, max(0.0, seconds))
 
 
 # 账号登录端点沿用 MiService 验证过的移动端 UA（只用于 serviceLogin/Auth2）
@@ -404,7 +441,7 @@ class MinaClient:
         params: dict | None = None,
         cookies: dict | None = None,
         form: dict | None = None,
-    ):
+    ) -> tuple[int, str, dict[str, str]]:
         token = await self._mini.ensure("micoapi", max_age=0)
         cookie = {"userId": self._mini.user_id, "serviceToken": token}
         if cookies:
@@ -421,6 +458,9 @@ class MinaClient:
 
         async with asyncio.timeout(10):
             async with _request() as resp:
+                response_headers = {
+                    str(key): str(value) for key, value in resp.headers.items()
+                }
                 text = await resp.text()
                 if resp.status == 401:
                     token = await self._mini.ensure("micoapi", force=True)
@@ -429,12 +469,15 @@ class MinaClient:
                         + "".join(f"; {k}={v}" for k, v in (cookies or {}).items())
                     )
                     async with _request() as retry:
-                        return retry.status, await retry.text()
-                return resp.status, text
+                        retry_headers = {
+                            str(key): str(value) for key, value in retry.headers.items()
+                        }
+                        return retry.status, await retry.text(), retry_headers
+                return resp.status, text, response_headers
 
     async def device_list(self) -> list:
         """账号下的小爱设备：每项含 deviceID(uuid) / hardware(型号) / name。"""
-        status, text = await self._get(
+        status, text, _headers = await self._get(
             f"{_b('mina')}/admin/v2/device_list", params={"master": "0"}
         )
         if status != 200:
@@ -459,24 +502,36 @@ class MinaClient:
             "timestamp": str(int(time.time() * 1000)),
             "limit": str(limit),
         }
-        status, text = await self._get(
+        status, text, headers = await self._get(
             f"{_b('profile')}/device_profile/v2/conversation",
             params=params,
             cookies={"deviceId": device_uuid},
         )
         if status != 200:
             if strict:
-                raise RuntimeError("conversation HTTP %s" % status)
+                retry_raw = next(
+                    (
+                        value
+                        for key, value in headers.items()
+                        if key.lower() == "retry-after"
+                    ),
+                    None,
+                )
+                raise ConversationError(
+                    "conversation HTTP %s" % status,
+                    status=status,
+                    retry_after=_retry_after_seconds(retry_raw),
+                )
             return []
         try:
             payload = json.loads(text)
         except ValueError as err:
             if strict:
-                raise RuntimeError("conversation invalid JSON") from err
+                raise ConversationError("conversation invalid JSON") from err
             return []
         if not isinstance(payload, dict) or payload.get("code") != 0:
             if strict:
-                raise RuntimeError("conversation rejected")
+                raise ConversationError("conversation rejected")
             return []
         inner = payload.get("data")
         if isinstance(inner, str):
@@ -484,12 +539,12 @@ class MinaClient:
                 inner = json.loads(inner)
             except ValueError as err:
                 if strict:
-                    raise RuntimeError("conversation invalid inner JSON") from err
+                    raise ConversationError("conversation invalid inner JSON") from err
                 return []
         records = (inner or {}).get("records") or []
         if not isinstance(records, list):
             if strict:
-                raise RuntimeError("conversation records is not a list")
+                raise ConversationError("conversation records is not a list")
             return []
         return records
 
@@ -500,7 +555,7 @@ class MinaClient:
             "path": path,
             "requestId": "app_ios_" + binascii.hexlify(os.urandom(15)).decode(),
         }
-        status, text = await self._get(
+        status, text, _headers = await self._get(
             f"{_b('mina')}/remote/ubus",
             params=params,
             cookies={"deviceId": device_uuid},

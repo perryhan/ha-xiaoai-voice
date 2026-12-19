@@ -6,13 +6,16 @@ from typing import Any
 
 from .const import (
     CONF_MODE,
+    CONF_INTERVAL,
     CONF_RECEIVE_UUIDS,
     CONF_REPLY_DID,
     CONF_SPEAKERS,
+    DEFAULT_INTERVAL,
     MODE_DESCRIPTIONS,
     MODE_LABELS,
     MODE_SELECT,
     MODES,
+    POLL_BUDGET_PER_SECOND,
     normalize_mode,
     resolve_receive_uuids,
     speaker_labels,
@@ -115,6 +118,13 @@ def build_entry_payload(entry: Any, runtime: Any, version: str) -> dict:
     counters = {"heard": 0, "acted": 0, "spoke": 0}
     if engine is not None:
         counters.update({k: int(v) for k, v in engine.counters.items() if k in counters})
+    interval = getattr(
+        engine,
+        "interval",
+        entry.options.get(
+            CONF_INTERVAL, entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL)
+        ),
+    )
     return {
         "entry_id": entry.entry_id,
         "version": version,
@@ -136,6 +146,10 @@ def build_entry_payload(entry: Any, runtime: Any, version: str) -> dict:
         "speakers": rows,
         "counters": counters,
         "last_text": getattr(engine, "last_text", "") or "",
+        "polling": {
+            "budget_per_second": float(POLL_BUDGET_PER_SECOND),
+            "interval": float(interval),
+        },
     }
 
 

@@ -428,6 +428,7 @@ class XiaoaiVoicePanel extends HTMLElement {
     const invalid = !draft.reply || recvCount === 0;
     const canSave = this._dirty && !this._saving && !invalid;
     const counters = entry.counters || {};
+    const pollHint = this._pollHint(entry, recvCount, online.length);
     const entryPicker =
       (this._data.entries || []).length > 1
         ? `<label class="entry-picker">管理条目
@@ -500,6 +501,7 @@ class XiaoaiVoicePanel extends HTMLElement {
                 <span class="pill">可多选</span>
               </legend>
               <p class="group-desc">只轮询勾选的音箱；它们收到的指令由语音桥接管。</p>
+              ${pollHint ? `<div class="rate-note" role="note">${escapeHtml(pollHint)}</div>` : ""}
               <div class="option-grid">
                 ${speakers.map((spk) => this._optionCard(spk, "receive", recv.has(spk.uuid))).join("")}
               </div>
@@ -642,6 +644,25 @@ class XiaoaiVoicePanel extends HTMLElement {
         }
       </div>`;
   }
+
+  _pollHint(entry, recvCount, onlineCount) {
+    const plan = (entry && entry.polling) || {};
+    const budget = Number(plan.budget_per_second);
+    const interval = Number(plan.interval);
+    if (!(budget > 0) || !(interval > 0) || recvCount <= 0) return "";
+    // 总预算固定；多台监听按台数分摊，因此每台的读取间隔随台数变长。
+    const period = Math.max(interval, recvCount / budget);
+    const seconds =
+      period >= 10
+        ? period.toFixed(0)
+        : period >= 1
+          ? period.toFixed(1).replace(/\.0$/, "")
+          : period.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    const budgetText = Number.isInteger(budget) ? String(budget) : budget.toFixed(1);
+    return recvCount === 1
+      ? `当前只监听这台，可独享每秒 ${budgetText} 次的读取预算，响应最快，读取间隔约每 ${seconds} 秒一次。`
+      : `当前选 ${recvCount} 台同时监听：每台约每 ${seconds} 秒读取一次。多台会分摊每秒 ${budgetText} 次的总预算，所以每台比单选慢；总请求量不会随台数成倍增加。`;
+  }
 }
 
 function spkMeta(spk) {
@@ -738,6 +759,7 @@ const STYLES = `
   .legend-title { font-size: 14px; font-weight: 700; }
   .pill { font-size: 11px; color: var(--secondary-text-color, #6b7280); border: 1px solid var(--divider-color, #d1d5db); padding: 1px 7px; border-radius: 999px; font-weight: 500; }
   .group-desc { font-size: 12px; line-height: 1.55; color: var(--secondary-text-color, #6b7280); margin: 7px 0 10px; }
+  .rate-note { font-size: 12px; line-height: 1.65; color: var(--primary-text-color, #374151); background: color-mix(in srgb, var(--primary-color, #03a9f4) 8%, transparent); border-left: 3px solid color-mix(in srgb, var(--primary-color, #03a9f4) 55%, transparent); border-radius: 6px; padding: 8px 10px; margin: 0 0 10px; }
   .option-grid { display: grid; gap: 8px; }
   .option {
     display: flex; align-items: flex-start; gap: 9px; cursor: pointer;
