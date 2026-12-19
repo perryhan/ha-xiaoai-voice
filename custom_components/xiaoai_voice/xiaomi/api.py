@@ -445,8 +445,14 @@ class MinaClient:
             return []
         return payload.get("data") or []
 
-    async def conversation(self, hardware: str, device_uuid: str, limit: int = 3):
-        """读最近的对话记录。hardware 必须是型号（如 L17A），deviceId 必须是音箱 uuid。"""
+    async def conversation(
+        self, hardware: str, device_uuid: str, limit: int = 3, *, strict: bool = False
+    ):
+        """读最近的对话记录。hardware 必须是型号（如 L17A），deviceId 必须是音箱 uuid。
+
+        strict=True 时接口/解析失败会抛异常，供启动基线判断"确认读到了历史"，
+        避免把失败误当成"没有历史"后开始重放。
+        """
         params = {
             "source": "dialogu",
             "hardware": hardware,
@@ -459,20 +465,32 @@ class MinaClient:
             cookies={"deviceId": device_uuid},
         )
         if status != 200:
+            if strict:
+                raise RuntimeError("conversation HTTP %s" % status)
             return []
         try:
             payload = json.loads(text)
-        except ValueError:
+        except ValueError as err:
+            if strict:
+                raise RuntimeError("conversation invalid JSON") from err
             return []
-        if payload.get("code") != 0:
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            if strict:
+                raise RuntimeError("conversation rejected")
             return []
         inner = payload.get("data")
         if isinstance(inner, str):
             try:
                 inner = json.loads(inner)
-            except ValueError:
+            except ValueError as err:
+                if strict:
+                    raise RuntimeError("conversation invalid inner JSON") from err
                 return []
         records = (inner or {}).get("records") or []
+        if not isinstance(records, list):
+            if strict:
+                raise RuntimeError("conversation records is not a list")
+            return []
         return records
 
     async def ubus(self, device_uuid: str, method: str, path: str, message: dict):

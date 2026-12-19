@@ -27,6 +27,15 @@ _LOGGER = logging.getLogger(__name__)
 
 VERIFY_WAIT = 0.5
 UNAVAILABLE = ("unavailable", "unknown", None)
+# 启动时先读一次历史建立基线；时间戳早于启动时刻太多的迟到记录也不再执行。
+# 宁可漏掉重启瞬间的一条指令，也绝不把已经执行过的旧指令再执行一遍。
+STARTUP_SKEW_MS = 2000
+MAX_SEEN = 200
+# 所有音箱合计的轮询预算（次/秒）。逐台轮询时不能因为音箱多就把云端请求成倍放大。
+POLL_BUDGET_PER_SECOND = 10.0
+# 读取失败（超时、5xx、HTTP 429 限流）时指数退避，恢复成功后回到正常间隔。
+BACKOFF_MIN = 0.5
+BACKOFF_MAX = 30.0
 
 
 class VoiceEngine:
@@ -52,7 +61,9 @@ class VoiceEngine:
         self.speaker = Speaker(hass, mina, miot)
         self.seen: dict[str, set] = {s["uuid"]: set() for s in speakers}
         self._tasks: list[asyncio.Task] = []
+        self._inflight: set[asyncio.Task] = set()
         self._stopping = False
+        self.started_ms = int(time.time() * 1000)
         self.counters = {"heard": 0, "acted": 0, "spoke": 0}
         self.last_text = ""
         self.listeners: list = []
@@ -70,38 +81,122 @@ class VoiceEngine:
 
     async def async_stop(self) -> None:
         self._stopping = True
-        for task in self._tasks:
+        pending = list(self._tasks) + list(self._inflight)
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
+        self._inflight.clear()
 
     def notify(self) -> None:
         for cb in list(self.listeners):
             cb()
 
     # ---------------------------------------------------------------- 轮询
+    def _schedule(self, coro) -> asyncio.Task:
+        """创建可跟踪的后台任务，卸载条目时一并取消，避免旧引擎残留执行。"""
+        task = self.hass.async_create_task(coro)
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+        return task
+
+    @staticmethod
+    def _record_id(rec: dict) -> str:
+        rid = rec.get("requestId")
+        if rid is None or rid == "":
+            rid = rec.get("time")
+        if rid is not None and rid != "":
+            return str(rid)
+        return "raw:" + repr(sorted(rec.items()))
+
+    def _remember(self, device_uuid: str, rid: str) -> None:
+        seen = self.seen.setdefault(device_uuid, set())
+        seen.add(rid)
+        if len(seen) > MAX_SEEN:
+            self.seen[device_uuid] = set(list(seen)[-100:])
+
+    def _is_stale(self, rec: dict) -> bool:
+        """记录时间明显早于本引擎启动时刻：属于历史或启动前遗留，不执行。"""
+        try:
+            stamp = float(rec.get("time") or 0)
+        except (TypeError, ValueError):
+            return False
+        if stamp <= 0:
+            return False
+        return stamp < self.started_ms - STARTUP_SKEW_MS
+
+    async def _fetch_records(self, hardware: str, device_uuid: str):
+        """返回记录列表；失败返回 None。只有成功读到（包括空列表）才算基线就绪。"""
+        try:
+            records = await asyncio.wait_for(
+                self.mina.conversation(
+                    hardware, device_uuid, limit=2, strict=True
+                ),
+                timeout=2.0,
+            )
+            if not isinstance(records, list):
+                raise RuntimeError("conversation records is not a list")
+            return records
+        except asyncio.TimeoutError:
+            _LOGGER.debug("启动/轮询超时 device=%s", device_uuid)
+            return None
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("启动/轮询失败 device=%s: %s", device_uuid, err)
+            return None
+
     async def _poll(self, spk: dict) -> None:
         hardware = spk.get("hw") or ""
+        device_uuid = spk["uuid"]
+        primed = False
+        failures = 0
+        # 三台音箱共享约 10 次/秒的请求预算，避免各自 10 次/秒触发小米云 429。
+        poll_gap = max(self.interval, len(self.speakers) / POLL_BUDGET_PER_SECOND)
         while not self._stopping:
             started = time.monotonic()
-            try:
-                records = await asyncio.wait_for(
-                    self.mina.conversation(hardware, spk["uuid"], limit=2), timeout=2.0
+            records = await self._fetch_records(hardware, device_uuid)
+            delay = poll_gap
+            if records is None:
+                failures += 1
+                backoff = min(BACKOFF_MAX, BACKOFF_MIN * (2 ** min(failures - 1, 6)))
+                delay = max(poll_gap, backoff)
+                if failures == 1 or failures % 10 == 0:
+                    _LOGGER.warning(
+                        "[%s] 暂时读不到对话记录，%.1fs 后重试（连续第 %d 次）",
+                        spk.get("name"), delay, failures,
+                    )
+            elif not primed:
+                # 第一次成功读取只建立基线：把当时已有的历史全部记为已见，
+                # 不调用处理/执行；此后出现的新记录才允许触发动作。
+                primed = True
+                failures = 0
+                for rec in records:
+                    if isinstance(rec, dict):
+                        self._remember(device_uuid, self._record_id(rec))
+                _LOGGER.info(
+                    "[%s] 启动基线已建立：跳过已有历史 %d 条，只处理之后的新指令",
+                    spk.get("name"), len(records),
                 )
-            except asyncio.TimeoutError:
-                records = []
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("轮询失败 %s: %s", spk.get("name"), err)
-                records = []
-            for rec in records:
-                rid = rec.get("requestId") or rec.get("time")
-                if rid in self.seen[spk["uuid"]]:
-                    continue
-                self.seen[spk["uuid"]].add(rid)
-                if len(self.seen[spk["uuid"]]) > 200:
-                    self.seen[spk["uuid"]] = set(list(self.seen[spk["uuid"]])[-100:])
-                self.hass.async_create_task(self._handle(spk, rec))
+            else:
+                if failures:
+                    _LOGGER.info("[%s] 轮询已恢复（此前连续失败 %d 次）", spk.get("name"), failures)
+                failures = 0
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    rid = self._record_id(rec)
+                    if rid in self.seen.setdefault(device_uuid, set()):
+                        continue
+                    self._remember(device_uuid, rid)
+                    if self._is_stale(rec):
+                        _LOGGER.info(
+                            "[%s] 忽略启动前遗留记录：%s",
+                            spk.get("name"), str(rec.get("query") or "")[:80],
+                        )
+                        continue
+                    self._schedule(self._handle(spk, rec))
             elapsed = time.monotonic() - started
-            await asyncio.sleep(max(0.02, self.interval - elapsed))
+            await asyncio.sleep(max(0.02, delay - elapsed))
 
     # ---------------------------------------------------------------- 处理
     async def _handle(self, spk: dict, rec: dict) -> None:
@@ -128,18 +223,18 @@ class VoiceEngine:
         gen = self.speaker.new_generation()
         target = self._reply_speaker(spk)
         # 收到就掐：小爱通常在 1 秒内起播
-        self.hass.async_create_task(self.speaker.arrival(target))
+        self._schedule(self.speaker.arrival(target))
 
         kind, payload = self.matcher.route(text)
         if kind == "say":
             if not silent:
                 await self._say(target, payload)
-            self.hass.async_create_task(self.speaker.after(target, gen))
+            self._schedule(self.speaker.after(target, gen))
             return
 
         if kind == "action":
             dev, on, reply = payload
-            watcher = self.hass.async_create_task(self.speaker.during(target, gen))
+            watcher = self._schedule(self.speaker.during(target, gen))
             warn = await self._turn(dev, on)
             watcher.cancel()
             if warn:
@@ -150,7 +245,7 @@ class VoiceEngine:
                 await self._say(target, reply)
             else:
                 _LOGGER.debug("[silent] 已执行：%s -> %s", text, reply)
-            self.hass.async_create_task(self.speaker.after(target, gen))
+            self._schedule(self.speaker.after(target, gen))
             return
 
         # 本地判不了 → 交给 HA 自己的意图引擎当裁判
@@ -160,18 +255,18 @@ class VoiceEngine:
                 await self._say(target, speech)
             else:
                 _LOGGER.debug("[silent] HA 已处理（不回话）：%s", text)
-            self.hass.async_create_task(self.speaker.after(target, gen))
+            self._schedule(self.speaker.after(target, gen))
             return
 
         if silent:
             # 静默接管：保持安静，不补任何 TTS；只让看门狗压住小爱的原生回答。
-            self.hass.async_create_task(self.speaker.after(target, gen))
+            self._schedule(self.speaker.after(target, gen))
             return
 
         if self.mode == MODE_ALL:
             # 全接管：不管小爱原来怎么答，都由我们收口，绝不沉默
             await self._say(target, "这个指令我还不认识。")
-            self.hass.async_create_task(self.speaker.after(target, gen))
+            self._schedule(self.speaker.after(target, gen))
             return
 
         # 选择接管：我们掐了却没有下文 → 用小爱自己的原答案补上，避免"哑巴执行"

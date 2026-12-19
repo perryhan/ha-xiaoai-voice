@@ -64,7 +64,10 @@ It tries to stop the native answer through a Xiaomi cloud call and then asks the
 Every phrase is matched against the names and aliases in the Home Assistant entity registry (only light, switch, cover, fan and climate domains are handled). Rename an entity or add an alias in HA and the integration picks it up — nothing is hard-coded.
 
 **How often does it poll?**
-About 10 lightweight conversation-history requests per second by default. These are unofficial endpoints; use at your own discretion.
+By default all speakers share about 10 lightweight conversation-history requests per second (polled one at a time). If a request fails or the service rate-limits it, polling backs off automatically and returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
+
+**Will restarting Home Assistant re-run old commands?**
+No. Since 0.4.6, every startup or reload treats existing conversation history as a read-only baseline and never executes it; only commands that appear afterward are handled. Late-arriving records from before the restart are also rejected by timestamp. If you are on 0.4.5 or older, restarting or saving integration options may re-run recent history commands — please upgrade to 0.4.6.
 
 **Will my tokens appear in the logs?**
 No. Tokens are never logged, and the repository contains no account, key or device IDs.
