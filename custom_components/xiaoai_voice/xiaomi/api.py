@@ -655,10 +655,13 @@ class MiotClient:
             except ValueError:
                 return {"code": -1, "message": f"解密失败: {err}"}
 
-    async def play_text(self, did: str, text: str) -> dict:
+    async def play_text(
+        self, did: str, text: str, *, siid: int = 7, aiid: int = 3
+    ) -> dict:
+        """让设备念出文字；siid/aiid 由调用方按硬件型号选取，默认兼容 Sound Pro。"""
         return await self.request(
             "/miotspec/action",
-            {"params": {"did": did, "siid": 7, "aiid": 3, "in": [text]}},
+            {"params": {"did": did, "siid": siid, "aiid": aiid, "in": [text]}},
         )
 
     async def device_list(self) -> list:

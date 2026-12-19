@@ -17,6 +17,28 @@ from .xiaomi.api import MinaClient, MiotClient
 
 _LOGGER = logging.getLogger(__name__)
 
+# MiOT Play Text 在不同硬件上属于不同的智能音箱服务。旧版把所有型号都写死成
+# Sound Pro 的 7/3；Play 增强版实际在服务 5，云端会受理但设备拒绝执行。
+_PLAY_TEXT_ACTIONS: dict[str, tuple[int, int]] = {
+    "L05C": (5, 3),
+    "L17A": (7, 3),
+}
+_DEFAULT_PLAY_TEXT_ACTION = (7, 3)
+
+
+def play_text_action(hardware: object) -> tuple[int, int]:
+    """按硬件型号返回 (siid, aiid)；未知型号保留旧版动作，避免影响已正常的音箱。"""
+    model = str(hardware or "").strip().upper().rsplit(".", 1)[-1]
+    return _PLAY_TEXT_ACTIONS.get(model, _DEFAULT_PLAY_TEXT_ACTION)
+
+
+def _miot_play_succeeded(result: object) -> bool:
+    """MIoT 外层成功只代表云端受理，还必须检查设备执行结果的内层 code。"""
+    if not isinstance(result, dict) or result.get("code") != 0:
+        return False
+    detail = result.get("result")
+    return isinstance(detail, dict) and detail.get("code") == 0
+
 
 class Speaker:
     def __init__(self, hass: HomeAssistant, mina: MinaClient, miot: MiotClient) -> None:
@@ -71,9 +93,21 @@ class Speaker:
             did = spk.get("miot")
             if did:
                 try:
-                    result = await asyncio.wait_for(self.miot.play_text(str(did), text), timeout=8.0)
-                    ok = result.get("code") == 0
+                    siid, aiid = play_text_action(spk.get("hw"))
+                    result = await asyncio.wait_for(
+                        self.miot.play_text(str(did), text, siid=siid, aiid=aiid),
+                        timeout=8.0,
+                    )
+                    ok = _miot_play_succeeded(result)
                     _LOGGER.debug("MIoT PlayText %s -> %s", spk.get("name"), result)
+                    if not ok:
+                        detail = result.get("result") if isinstance(result, dict) else None
+                        _LOGGER.warning(
+                            "MIoT PlayText 未执行：%s（外层 code=%s，设备 code=%s），改用 UBUS 兜底",
+                            spk.get("name"),
+                            result.get("code") if isinstance(result, dict) else None,
+                            detail.get("code") if isinstance(detail, dict) else None,
+                        )
                 except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
                     _LOGGER.warning("MIoT 发声失败：%s", err)
             if not ok:

@@ -55,6 +55,8 @@ After restarting Home Assistant, **小爱语音桥** appears in the left sidebar
 - **Mode**: a Chinese radio choice for Selective takeover, Full takeover or Silent takeover. Silent takeover still recognises and executes commands — it just does not speak a reply.
 - **Test each speaker**: every online speaker has its own “试音” button. It reads that speaker's own UI label aloud (so two speakers with the same name can be told apart), and the result is shown on that row.
 
+Speaker tests and spoken replies choose the correct Mi Home Play Text action for the hardware model: Xiaomi Sound Pro (`L17A`) uses service 7 and Xiaoai Speaker Play Enhanced (`L05C`) uses service 5 (fixed in 0.5.3). Cloud acceptance is followed by a check of the device's execution result; if the device rejects the action, the fallback channel is tried, and a failure is reported honestly instead of showing a false success.
+
 After changing the listening speakers, reply speaker or mode, click **保存并应用** in the sticky footer. Wait for the reload confirmation.
 
 A service `xiaoai_voice.say` is also provided so automations can make the speaker announce a piece of text.
