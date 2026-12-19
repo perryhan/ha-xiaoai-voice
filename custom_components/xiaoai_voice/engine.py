@@ -35,6 +35,7 @@ MAX_SEEN = 200
 # 所有音箱合计的轮询预算（次/秒）。逐台轮询时不能因为音箱多就把云端请求成倍放大。
 POLL_BUDGET_PER_SECOND = 10.0
 # 读取失败（超时、5xx、HTTP 429 限流）时指数退避，恢复成功后回到正常间隔。
+# 退避和预算由所有监听音箱共享：失败时只放行一次探测，不能各台音箱各自重试。
 BACKOFF_MIN = 0.5
 BACKOFF_MAX = 30.0
 
@@ -69,6 +70,10 @@ class VoiceEngine:
         self._tasks: list[asyncio.Task] = []
         self._inflight: set[asyncio.Task] = set()
         self._stopping = False
+        self._poll_cond = asyncio.Condition()
+        self._poll_turn = 0
+        self._poll_failures = 0
+        self._next_poll_at = 0.0
         self.started_ms = int(time.time() * 1000)
         self.counters = {"heard": 0, "acted": 0, "spoke": 0}
         self.last_text = ""
@@ -76,9 +81,9 @@ class VoiceEngine:
 
     # ---------------------------------------------------------------- 生命周期
     async def async_start(self) -> None:
-        for spk in self.receivers:
+        for slot, spk in enumerate(self.receivers):
             self._tasks.append(self.hass.async_create_background_task(
-                self._poll(spk), name="xiaoai_voice_poll_%s" % spk["name"], eager_start=False
+                self._poll(spk, slot), name="xiaoai_voice_poll_%s" % spk["name"], eager_start=False
             ))
         _LOGGER.info(
             "小爱语音桥启动：监听 %d/%d 台音箱，模式 %s，间隔 %.2fs",
@@ -151,58 +156,90 @@ class VoiceEngine:
             _LOGGER.debug("启动/轮询失败 device=%s: %s", device_uuid, err)
             return None
 
-    async def _poll(self, spk: dict) -> None:
+    async def _poll(self, spk: dict, slot: int = 0) -> None:
         hardware = spk.get("hw") or ""
         device_uuid = spk["uuid"]
         primed = False
-        failures = 0
-        # 三台音箱共享约 10 次/秒的请求预算，避免各自 10 次/秒触发小米云 429。
-        poll_gap = max(self.interval, len(self.receivers) / POLL_BUDGET_PER_SECOND)
+        # 所有监听音箱共享约 10 次/秒的请求预算和同一份失败退避状态。
+        # 正常时按 slot 轮流放行；失败后只允许一个探测请求，其余协程也一起等待。
+        # v0.4.6 的退避放在单个协程里，轮转到另一台就把计数清零，仍会持续打满云端。
+        count = len(self.receivers)
+        poll_gap = max(self.interval, count / POLL_BUDGET_PER_SECOND)
+        # poll_gap 是同一台音箱两次读取的间隔；整个监听池任意两次请求的间隔还要除以台数。
+        # 例如 3 台、每台间隔 0.3s，共享后全局约每 0.1s 放行一次，总预算仍为 10 次/秒。
+        normal_spacing = poll_gap / count
         while not self._stopping:
-            started = time.monotonic()
-            records = await self._fetch_records(hardware, device_uuid)
-            delay = poll_gap
-            if records is None:
-                failures += 1
-                backoff = min(BACKOFF_MAX, BACKOFF_MIN * (2 ** min(failures - 1, 6)))
-                delay = max(poll_gap, backoff)
-                if failures == 1 or failures % 10 == 0:
-                    _LOGGER.warning(
-                        "[%s] 暂时读不到对话记录，%.1fs 后重试（连续第 %d 次）",
-                        spk.get("name"), delay, failures,
+            async with self._poll_cond:
+                while not self._stopping:
+                    due = self._next_poll_at - time.monotonic()
+                    if self._poll_turn % count != slot:
+                        await self._poll_cond.wait()
+                    elif due > 0:
+                        try:
+                            await asyncio.wait_for(self._poll_cond.wait(), timeout=due)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        break
+                if self._stopping:
+                    return
+                try:
+                    records = await self._fetch_records(hardware, device_uuid)
+                except BaseException:
+                    # 即使该探测被取消，也要把下一次机会交给下一台，不能让其他等待者卡死。
+                    self._poll_turn = (slot + 1) % count
+                    self._poll_cond.notify_all()
+                    raise
+                finished = time.monotonic()
+                if records is None:
+                    self._poll_failures += 1
+                    backoff = min(
+                        BACKOFF_MAX,
+                        BACKOFF_MIN * (2 ** min(self._poll_failures - 1, 6)),
                     )
-            elif not primed:
-                # 第一次成功读取只建立基线：把当时已有的历史全部记为已见，
-                # 不调用处理/执行；此后出现的新记录才允许触发动作。
-                primed = True
-                failures = 0
-                for rec in records:
-                    if isinstance(rec, dict):
-                        self._remember(device_uuid, self._record_id(rec))
-                _LOGGER.info(
-                    "[%s] 启动基线已建立：跳过已有历史 %d 条，只处理之后的新指令",
-                    spk.get("name"), len(records),
-                )
-            else:
-                if failures:
-                    _LOGGER.info("[%s] 轮询已恢复（此前连续失败 %d 次）", spk.get("name"), failures)
-                failures = 0
-                for rec in records:
-                    if not isinstance(rec, dict):
-                        continue
-                    rid = self._record_id(rec)
-                    if rid in self.seen.setdefault(device_uuid, set()):
-                        continue
-                    self._remember(device_uuid, rid)
-                    if self._is_stale(rec):
-                        _LOGGER.info(
-                            "[%s] 忽略启动前遗留记录：%s",
-                            spk.get("name"), str(rec.get("query") or "")[:80],
+                    delay = max(poll_gap, backoff)
+                    self._next_poll_at = finished + delay
+                    if self._poll_failures == 1 or self._poll_failures % 10 == 0:
+                        _LOGGER.warning(
+                            "[%s] 暂时读不到对话记录，%.1fs 后重试（连续第 %d 次）",
+                            spk.get("name"), delay, self._poll_failures,
                         )
-                        continue
-                    self._schedule(self._handle(spk, rec))
-            elapsed = time.monotonic() - started
-            await asyncio.sleep(max(0.02, delay - elapsed))
+                else:
+                    if self._poll_failures:
+                        _LOGGER.info(
+                            "[%s] 轮询已恢复（此前连续失败 %d 次）",
+                            spk.get("name"), self._poll_failures,
+                        )
+                    self._poll_failures = 0
+                    self._next_poll_at = finished + normal_spacing
+                    if not primed:
+                        # 第一次成功读取只建立基线：把当时已有的历史全部记为已见，
+                        # 不调用处理/执行；此后出现的新记录才允许触发动作。
+                        primed = True
+                        for rec in records:
+                            if isinstance(rec, dict):
+                                self._remember(device_uuid, self._record_id(rec))
+                        _LOGGER.info(
+                            "[%s] 启动基线已建立：跳过已有历史 %d 条，只处理之后的新指令",
+                            spk.get("name"), len(records),
+                        )
+                    else:
+                        for rec in records:
+                            if not isinstance(rec, dict):
+                                continue
+                            rid = self._record_id(rec)
+                            if rid in self.seen.setdefault(device_uuid, set()):
+                                continue
+                            self._remember(device_uuid, rid)
+                            if self._is_stale(rec):
+                                _LOGGER.info(
+                                    "[%s] 忽略启动前遗留记录：%s",
+                                    spk.get("name"), str(rec.get("query") or "")[:80],
+                                )
+                                continue
+                            self._schedule(self._handle(spk, rec))
+                self._poll_turn = (slot + 1) % count
+                self._poll_cond.notify_all()
 
     # ---------------------------------------------------------------- 处理
     async def _handle(self, spk: dict, rec: dict) -> None:
