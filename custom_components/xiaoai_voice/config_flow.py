@@ -43,6 +43,7 @@ from .const import (
     CONF_MODE,
     CONF_PASS_TOKEN,
     CONF_REPLY_DID,
+    CONF_RECEIVE_UUIDS,
     CONF_SPEAKERS,
     CONF_SSECURITY,
     CONF_USER_ID,
@@ -53,6 +54,7 @@ from .const import (
     MODES,
     map_miot_devices,
     normalize_mode,
+    resolve_receive_uuids,
     speaker_labels,
     speaker_uuid_for_id,
 )
@@ -342,11 +344,12 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_MIOT_TOKEN: mini.miot_token,
                 CONF_MIOT_SAVED: mini.miot_saved if mini.miot_token else 0,
                 CONF_SPEAKERS: speakers,
-                CONF_REPLY_DID: speakers[0]["uuid"],
             },
             options={
                 CONF_MODE: MODE_SELECT,
                 CONF_INTERVAL: DEFAULT_INTERVAL,
+                CONF_REPLY_DID: speakers[0]["uuid"],
+                CONF_RECEIVE_UUIDS: [s["uuid"] for s in speakers],
             },
         )
 
@@ -386,14 +389,22 @@ class XiaoaiVoiceOptionsFlow(config_entries.OptionsFlow):
         self._entry = config_entry
 
     async def async_step_init(self, user_input=None) -> FlowResult:
-        if user_input is not None:
-            return self.async_create_entry(data={**self._entry.options, **user_input})
-
-        current = {**{CONF_MODE: MODE_SELECT, CONF_REPLY_DID: ""}, **self._entry.options}
-        current_mode = normalize_mode(current.get(CONF_MODE))
         speakers = self._entry.data.get(CONF_SPEAKERS) or []
+        if user_input is not None:
+            data = {**self._entry.options, **user_input}
+            data[CONF_RECEIVE_UUIDS] = resolve_receive_uuids(
+                speakers, data.get(CONF_RECEIVE_UUIDS)
+            )
+            return self.async_create_entry(data=data)
+
+        current = {
+            **{CONF_MODE: MODE_SELECT, CONF_REPLY_DID: "", CONF_RECEIVE_UUIDS: None},
+            **self._entry.options,
+        }
+        current_mode = normalize_mode(current.get(CONF_MODE))
         labels = speaker_labels(speakers)
         mode_options = [SelectOptionDict(value=m, label=MODE_LABELS[m]) for m in MODES]
+        current_receive = resolve_receive_uuids(speakers, current.get(CONF_RECEIVE_UUIDS))
         wanted_reply = current.get(CONF_REPLY_DID) or self._entry.data.get(CONF_REPLY_DID)
         default_reply = speaker_uuid_for_id(speakers, wanted_reply) or (
             str(speakers[0].get("uuid") or "") if speakers else ""
@@ -421,6 +432,18 @@ class XiaoaiVoiceOptionsFlow(config_entries.OptionsFlow):
                                 for s, label in zip(speakers, labels)
                             ],
                             mode=SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_RECEIVE_UUIDS, default=current_receive
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[
+                                SelectOptionDict(value=s["uuid"], label=label)
+                                for s, label in zip(speakers, labels)
+                            ],
+                            mode=SelectSelectorMode.DROPDOWN,
+                            multiple=True,
                         )
                     ),
                 }

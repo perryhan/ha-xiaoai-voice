@@ -18,6 +18,7 @@ from .const import (
     MODE_SILENT,
     find_speaker_by_id,
     normalize_mode,
+    resolve_receive_uuids,
 )
 from .matcher import Matcher
 from .speaker import Speaker
@@ -49,6 +50,7 @@ class VoiceEngine:
         mode: str,
         interval: float,
         reply_did: str,
+        receive_uuids: list[str] | None = None,
     ) -> None:
         self.hass = hass
         self.mina = mina
@@ -57,6 +59,10 @@ class VoiceEngine:
         self.mode = normalize_mode(mode)
         self.interval = interval
         self.reply_did = reply_did
+        # 监听（轮询）与回话是两套独立路由：可以只听其中一台，却让另一台回答。
+        # 没传 receive_uuids 的老调用默认监听全部，保持 v0.4.x 的行为。
+        self.receive_uuids = resolve_receive_uuids(speakers, receive_uuids)
+        self.receivers = [spk for spk in speakers if spk.get("uuid") in self.receive_uuids]
         self.matcher = Matcher(hass)
         self.speaker = Speaker(hass, mina, miot)
         self.seen: dict[str, set] = {s["uuid"]: set() for s in speakers}
@@ -70,13 +76,13 @@ class VoiceEngine:
 
     # ---------------------------------------------------------------- 生命周期
     async def async_start(self) -> None:
-        for spk in self.speakers:
+        for spk in self.receivers:
             self._tasks.append(self.hass.async_create_background_task(
                 self._poll(spk), name="xiaoai_voice_poll_%s" % spk["name"], eager_start=False
             ))
         _LOGGER.info(
-            "小爱语音桥启动：%d 台音箱，模式 %s，间隔 %.2fs",
-            len(self.speakers), self.mode, self.interval,
+            "小爱语音桥启动：监听 %d/%d 台音箱，模式 %s，间隔 %.2fs",
+            len(self.receivers), len(self.speakers), self.mode, self.interval,
         )
 
     async def async_stop(self) -> None:
@@ -151,7 +157,7 @@ class VoiceEngine:
         primed = False
         failures = 0
         # 三台音箱共享约 10 次/秒的请求预算，避免各自 10 次/秒触发小米云 429。
-        poll_gap = max(self.interval, len(self.speakers) / POLL_BUDGET_PER_SECOND)
+        poll_gap = max(self.interval, len(self.receivers) / POLL_BUDGET_PER_SECOND)
         while not self._stopping:
             started = time.monotonic()
             records = await self._fetch_records(hardware, device_uuid)

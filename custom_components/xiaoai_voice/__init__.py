@@ -26,6 +26,7 @@ from .const import (
     CONF_MODE,
     CONF_PASS_TOKEN,
     CONF_REPLY_DID,
+    CONF_RECEIVE_UUIDS,
     CONF_SPEAKERS,
     CONF_SSECURITY,
     CONF_USER_ID,
@@ -34,10 +35,12 @@ from .const import (
     MODE_SELECT,
     TOKEN_REFRESH_AGE,
     normalize_mode,
+    resolve_receive_uuids,
     speaker_uuid_for_id,
     sync_speakers_from_devices,
 )
 from .engine import VoiceEngine
+from . import panel as voice_panel
 from . import services as voice_services
 from .xiaomi import api
 
@@ -166,6 +169,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not runtime.speakers:
         raise ConfigEntryNotReady("配置的音箱都不在线")
 
+    mode = normalize_mode(
+        entry.options.get(CONF_MODE, entry.data.get(CONF_MODE, MODE_SELECT))
+    )
+    receive_uuids = resolve_receive_uuids(
+        runtime.speakers, entry.options.get(CONF_RECEIVE_UUIDS)
+    )
+    reply_did = speaker_uuid_for_id(
+        runtime.speakers,
+        entry.options.get(CONF_REPLY_DID)
+        or entry.data.get(CONF_REPLY_DID)
+        or "",
+    ) or str(runtime.speakers[0]["uuid"])
+    option_updates: dict = {}
+    if entry.options.get(CONF_MODE) != mode:
+        option_updates[CONF_MODE] = mode
+    if entry.options.get(CONF_RECEIVE_UUIDS) != receive_uuids:
+        option_updates[CONF_RECEIVE_UUIDS] = receive_uuids
+    if entry.options.get(CONF_REPLY_DID) != reply_did:
+        option_updates[CONF_REPLY_DID] = reply_did
+    if option_updates:
+        # 此时 update listener 还没挂上，写入规范化选项不会触发额外重载。
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, **option_updates}
+        )
+
     await runtime.async_persist_tokens(hass)
 
     runtime.engine = VoiceEngine(
@@ -173,21 +201,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         mina=runtime.mina,
         miot=runtime.miot,
         speakers=runtime.speakers,
-        mode=normalize_mode(entry.options.get(CONF_MODE, entry.data.get(CONF_MODE, MODE_SELECT))),
+        mode=mode,
         interval=float(entry.options.get(CONF_INTERVAL, entry.data.get(CONF_INTERVAL, DEFAULT_INTERVAL))),
-        reply_did=str(entry.options.get(CONF_REPLY_DID, entry.data.get(CONF_REPLY_DID, ""))),
+        reply_did=reply_did,
+        receive_uuids=receive_uuids,
     )
     await runtime.engine.async_start()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
     await voice_services.async_register(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    voice_panel.async_register_websocket(hass)
+    try:
+        await voice_panel.async_register_panel(hass)
+    except Exception:  # noqa: BLE001
+        # 面板脚本或前端注册异常不应拖垮已经就绪的语音轮询/服务。
+        _LOGGER.exception("注册小爱语音桥侧边栏面板失败（语音桥本体仍会继续工作）")
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
     _LOGGER.info(
-        "小爱语音桥已加载：%d 台音箱，模式 %s",
-        len(runtime.speakers),
-        runtime.engine.mode,
+        "小爱语音桥已加载：%d 台在线，监听 %d 台，回话 %s，模式 %s",
+        len(runtime.speakers), len(receive_uuids), reply_did, mode,
     )
     return True
 

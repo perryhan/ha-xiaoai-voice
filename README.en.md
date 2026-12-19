@@ -45,7 +45,17 @@ Choose one of three modes in **Settings → Devices & services → Xiaoai Voice 
 | Full takeover | Handle every command in HA and reply, including questions passed to HA Assist |
 | Silent takeover | Still execute recognised commands, but never speak a reply |
 
-In the same dialog you can pick which Xiaoai speaker should speak the replies. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
+In the same dialog you can pick which Xiaoai speaker should speak the replies and which speakers it should listen to. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
+
+### Sidebar control panel (0.5.0+)
+
+After restarting Home Assistant, **小爱语音桥** appears in the left sidebar. It has three independently collapsible sections (their open/closed state is remembered):
+
+- **Listen and reply**: the checkboxes choose which online speakers to listen to; the radio buttons choose which one speaks the replies. They are independent — for example, listen only to the living-room Sound Pro but reply through Xiaoai Play Enhanced. The replying speaker does not have to be in the listening list. By default every online speaker listens and the first online speaker replies. Only the selected listening speakers are polled.
+- **Mode**: a Chinese radio choice for Selective takeover, Full takeover or Silent takeover. Silent takeover still recognises and executes commands — it just does not speak a reply.
+- **Test each speaker**: every online speaker has its own “试音” button. It reads that speaker's own UI label aloud (so two speakers with the same name can be told apart), and the result is shown on that row.
+
+After changing the listening speakers, reply speaker or mode, click **保存并应用** in the sticky footer. Wait for the reload confirmation.
 
 A service `xiaoai_voice.say` is also provided so automations can make the speaker announce a piece of text.
 
@@ -64,7 +74,7 @@ It tries to stop the native answer through a Xiaomi cloud call and then asks the
 Every phrase is matched against the names and aliases in the Home Assistant entity registry (only light, switch, cover, fan and climate domains are handled). Rename an entity or add an alias in HA and the integration picks it up — nothing is hard-coded.
 
 **How often does it poll?**
-By default all speakers share about 10 lightweight conversation-history requests per second (polled one at a time). If a request fails or the service rate-limits it, polling backs off automatically and returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
+By default all listening speakers share about 10 lightweight conversation-history requests per second (polled one at a time). If you check only some speakers in the sidebar, only those are polled. If a request fails or the service rate-limits it, polling backs off automatically and returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
 
 **Will restarting Home Assistant re-run old commands?**
 No. Since 0.4.6, every startup or reload treats existing conversation history as a read-only baseline and never executes it; only commands that appear afterward are handled. Late-arriving records from before the restart are also rejected by timestamp. If you are on 0.4.5 or older, restarting or saving integration options may re-run recent history commands — please upgrade to 0.4.6.

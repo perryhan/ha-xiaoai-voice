@@ -14,6 +14,7 @@ CONF_MIOT_TOKEN = "miot_token"
 CONF_MIOT_SAVED = "miot_saved_at"
 CONF_SPEAKERS = "speakers"
 CONF_REPLY_DID = "reply_did"
+CONF_RECEIVE_UUIDS = "receive_uuids"
 CONF_INTERVAL = "interval"
 CONF_MODE = "mode"
 
@@ -84,6 +85,25 @@ def speaker_uuid_for_id(speakers: list[dict], value: object) -> str:
         if wanted in ids:
             return _text(speaker.get("uuid"))
     return ""
+
+
+def resolve_receive_uuids(speakers: list[dict], raw: object) -> list[str]:
+    """把监听范围归一为在线音箱的 uuid 列表。
+
+    未配置时默认监听全部；至少保留一台（配置值全部失效时也回落到全部），
+    顺序始终跟随设备列表，界面不会因为集合顺序而跳动。
+    """
+    valid = [_text(speaker.get("uuid")) for speaker in speakers if _text(speaker.get("uuid"))]
+    if not valid or raw is None:
+        return valid
+    values = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    wanted = {
+        resolved
+        for value in values
+        if (resolved := speaker_uuid_for_id(speakers, value))
+    }
+    selected = [uuid for uuid in valid if uuid in wanted]
+    return selected or valid
 
 
 def find_speaker_by_id(speakers: list[dict], value: object) -> dict | None:
