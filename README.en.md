@@ -49,7 +49,7 @@ In the same dialog you can pick which Xiaoai speaker should speak the replies an
 
 ### Dashboard control card (0.6.0+)
 
-After restarting Home Assistant the integration no longer adds a sidebar entry. The card registers automatically: edit any dashboard → **Add card** → search for **小爱语音桥** (or select its preview), then save the dashboard. It has three independently collapsible sections (their open/closed state is remembered) and can be placed on any dashboard view:
+After restarting Home Assistant the integration no longer adds a sidebar entry. The card registers automatically, but the built-in **Overview** is a generated dashboard and does not accept custom cards. First create your own dashboard in **Settings → Dashboards → Add dashboard** (start from an empty dashboard), then open it → **Edit → Add card** → search for **小爱语音桥** (or select its preview) and save. In YAML its type is `custom:xiaoai-voice-card`. It has three independently collapsible sections (their open/closed state is remembered) and can be placed on any editable dashboard view:
 
 - **Listen and reply**: the checkboxes choose which online speakers to listen to; the radio buttons choose which one speaks the replies. They are independent — for example, listen only to the living-room Sound Pro but reply through Xiaoai Play Enhanced. The replying speaker does not have to be in the listening list. By default every online speaker listens and the first online speaker replies. Only the selected listening speakers are polled.
 - **Mode**: a Chinese radio choice for Selective takeover, Full takeover or Silent takeover. Silent takeover still recognises and executes commands — it just does not speak a reply.
@@ -65,6 +65,9 @@ A service `xiaoai_voice.say` is also provided so automations can make the speake
 
 **Do I have to give it my account password?**
 No. You can simply scan the QR code and confirm on your phone, or choose account-and-password sign-in in the dialog. Either credential is used only to obtain a token from Xiaomi; the password is never stored. Tokens are stored only in your own Home Assistant configuration and are never uploaded anywhere else.
+
+**Why am I seeing another QR code when the integration is already added?**
+Starting with 0.6.1 the integration allows only one config entry. If one already exists, Home Assistant stops the duplicate add before opening a sign-in dialog, so you are not asked to scan again. To review or change the existing instance, open **Settings → Devices & services → Xiaoai Voice**.
 
 **The QR code is not recognized / sign-in does not finish. What should I try?**
 Make sure you are scanning the image returned by Xiaomi's official endpoint, not the old QR that re-encoded a link (fixed in 0.4.1). On a Xiaomi phone, try Settings → Mi Account, or your system camera. If one app cannot read it, try another scanner or close the dialog and use account-and-password sign-in.

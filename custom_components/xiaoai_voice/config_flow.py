@@ -105,6 +105,10 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # ---------- 第一步：选择登录方式 ----------
     async def async_step_user(self, user_input=None) -> FlowResult:
         """提供「扫码登录」和「账号密码登录」两种方式。"""
+        # 正常由 manifest 的 single_config_entry 在启动流程前拦截；这里再做
+        # 一次防线，避免旧版 Home Assistant 或直接调用步骤时又让用户扫码。
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
         return self.async_show_menu(
             step_id="user",
             menu_options=["qr", "password"],
