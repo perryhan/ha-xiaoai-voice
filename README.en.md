@@ -60,7 +60,7 @@ Starting with 0.8.0, the integration no longer creates a separate sidebar dashbo
 | Select **工作模式** | Selective takeover / Full takeover / Silent takeover. Silent takeover still recognises and executes commands — it just does not speak a reply. |
 | Button **试音 · speaker name** | Makes that one speaker read a test phrase containing its UI name, so same-name speakers can be told apart. It changes no settings. |
 
-Changes to listening, reply speaker or mode are saved automatically and reload the integration once; the new state takes effect after that reload, with no manual Save button. Speaker tests do not reload anything. The device page also exposes these entities plus the original **立刻读一次** / **试听回话** buttons.
+Changes to listening, reply speaker or mode are saved automatically and reload the integration once; the new state takes effect after that reload, with no manual Save button. Speaker tests do not reload anything. The device page also exposes these entities. Each **试音 · speaker name** button is shown by default; **立刻读一次** / **试听回话** are manual debugging buttons and are disabled by default starting with 0.9.1. Re-enable them in the entity settings when debugging; a reload will not disable them again.
 
 ### Sensors on the device page (0.9.0+)
 
