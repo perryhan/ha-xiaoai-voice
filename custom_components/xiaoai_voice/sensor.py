@@ -1,7 +1,8 @@
-"""观测实体：听到的条数、最后一次内容、token 剩余寿命。"""
+"""观测实体：接管音箱、登录账号、凭证寿命；听写内容默认停用。"""
 
 from __future__ import annotations
 
+import logging
 import time
 
 from homeassistant.components.sensor import SensorEntity
@@ -10,9 +11,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    CONF_DIAGNOSTIC_SENSORS_PRUNED,
     CONF_MODE,
     CONF_REPLY_DID,
     CONF_SPEAKERS,
+    CONF_USER_ID,
     DOMAIN,
     MODE_SELECT,
     MODE_UI_LABELS,
@@ -22,17 +25,58 @@ from .const import (
 )
 from . import XiaoaiRuntime
 
+_LOGGER = logging.getLogger(__name__)
+
+
+def async_disable_legacy_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """One-time migration: hide the two old always-on diagnostic sensors.
+
+    Disabled entities stay in the registry so existing history is kept and a
+    user can opt back in. The option marker prevents later reloads from
+    overriding a user's decision to re-enable them.
+    """
+    if entry.options.get(CONF_DIAGNOSTIC_SENSORS_PRUNED):
+        return False
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        registry = er.async_get(hass)
+        legacy_ids = {
+            f"{entry.entry_id}_heard",
+            f"{entry.entry_id}_last",
+        }
+        for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if registered.platform != DOMAIN or registered.unique_id not in legacy_ids:
+                continue
+            if registered.disabled_by is not None:
+                continue
+            registry.async_update_entity(
+                registered.entity_id,
+                disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+            )
+    except Exception:  # noqa: BLE001
+        # 注册表迁移失败不应拖垮语音桥；不写标记，下次重载重试。
+        _LOGGER.exception("停用旧版诊断传感器失败，将在下次重载重试")
+        return False
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.options, CONF_DIAGNOSTIC_SENSORS_PRUNED: True},
+    )
+    return True
+
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     runtime: XiaoaiRuntime = hass.data[DOMAIN][entry.entry_id]
+    async_disable_legacy_diagnostics(hass, entry)
     async_add_entities(
         [
             SpeakerCountSensor(runtime),
+            AccountSensor(runtime),
+            TokenAgeSensor(runtime),
             HeardCountSensor(runtime),
             LastTextSensor(runtime),
-            TokenAgeSensor(runtime),
         ]
     )
 
@@ -143,6 +187,7 @@ class SpeakerCountSensor(_Base):
 class HeardCountSensor(_Base):
     _attr_icon = "mdi:ear-hearing"
     _attr_native_unit_of_measurement = "条"
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, runtime: XiaoaiRuntime) -> None:
         super().__init__(runtime)
@@ -156,6 +201,7 @@ class HeardCountSensor(_Base):
 
 class LastTextSensor(_Base):
     _attr_icon = "mdi:message-text"
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, runtime: XiaoaiRuntime) -> None:
         super().__init__(runtime)
@@ -197,3 +243,22 @@ class TokenAgeSensor(_Base):
         attrs["mina"] = round((time.time() - (self.runtime.mini.mina_saved or 0)) / 3600, 1)
         attrs["miot"] = round((time.time() - (self.runtime.mini.miot_saved or 0)) / 3600, 1)
         return attrs
+
+
+class AccountSensor(_Base):
+    """当前登录的小米账号 ID，用来确认授权的是哪个账号。"""
+
+    _attr_icon = "mdi:account-circle"
+
+    def __init__(self, runtime: XiaoaiRuntime) -> None:
+        super().__init__(runtime)
+        self._attr_unique_id = f"{runtime.entry.entry_id}_account"
+        self._attr_name = "小米账号"
+
+    @property
+    def native_value(self):
+        return str(
+            self.runtime.entry.data.get(CONF_USER_ID)
+            or getattr(self.runtime.mini, "user_id", "")
+            or ""
+        ) or None
