@@ -70,16 +70,15 @@ class VoiceEngine:
         self.matcher = Matcher(hass)
         self.speaker = Speaker(hass, mina, miot)
         self.seen: dict[str, set] = {s["uuid"]: set() for s in speakers}
-        self._tasks: list[asyncio.Task] = []
+        # 按音箱 uuid 保存各自的轮询协程，收音范围变化时只停/启受影响的那几台。
+        self._tasks: dict[str, asyncio.Task] = {}
         self._inflight: set[asyncio.Task] = set()
         self._stopping = False
         # 所有监听协程共用请求节拍器；失败计数/退避则按音箱各自的 uuid 独立保存。
         self._pace_lock = asyncio.Lock()
         self._next_request_at = 0.0
-        count = max(1, len(self.receivers))
-        self._request_spacing = max(
-            self.interval / count, 1.0 / POLL_BUDGET_PER_SECOND
-        )
+        self._request_spacing = 0.0
+        self._update_request_spacing()
         self._poll_failures: dict[str, int] = {
             spk["uuid"]: 0 for spk in self.receivers
         }
@@ -89,11 +88,22 @@ class VoiceEngine:
         self.listeners: list = []
 
     # ---------------------------------------------------------------- 生命周期
+    def _update_request_spacing(self) -> None:
+        count = max(1, len(self.receivers))
+        self._request_spacing = max(
+            self.interval / count, 1.0 / POLL_BUDGET_PER_SECOND
+        )
+
+    def _start_poll_task(self, spk: dict) -> None:
+        uuid = str(spk["uuid"])
+        task = self.hass.async_create_background_task(
+            self._poll(spk), name="xiaoai_voice_poll_%s" % spk["name"], eager_start=False
+        )
+        self._tasks[uuid] = task
+
     async def async_start(self) -> None:
-        for slot, spk in enumerate(self.receivers):
-            self._tasks.append(self.hass.async_create_background_task(
-                self._poll(spk, slot), name="xiaoai_voice_poll_%s" % spk["name"], eager_start=False
-            ))
+        for spk in self.receivers:
+            self._start_poll_task(spk)
         _LOGGER.info(
             "小爱语音桥启动：监听 %d/%d 台音箱，模式 %s，间隔 %.2fs",
             len(self.receivers), len(self.speakers), self.mode, self.interval,
@@ -101,13 +111,59 @@ class VoiceEngine:
 
     async def async_stop(self) -> None:
         self._stopping = True
-        pending = list(self._tasks) + list(self._inflight)
+        pending = list(self._tasks.values()) + list(self._inflight)
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
         self._inflight.clear()
+
+    async def async_set_receive_uuids(self, receive_uuids: list[str]) -> None:
+        """热更新收音范围，不卸载实体或重新加载集成。
+
+        被关闭的音箱立即取消轮询；重新打开时从基线开始，不补执行关闭期间的旧指令。
+        回话、模式等其它设置仍由集成条目更新监听器走完整重载。
+        """
+        new_uuids = resolve_receive_uuids(self.speakers, receive_uuids)
+        if new_uuids == self.receive_uuids:
+            return
+        active = set(new_uuids)
+        self.receive_uuids = new_uuids
+        self.receivers = [
+            spk for spk in self.speakers if str(spk.get("uuid")) in active
+        ]
+
+        cancelled: list[asyncio.Task] = []
+        for uuid, task in list(self._tasks.items()):
+            if uuid in active:
+                continue
+            self._tasks.pop(uuid, None)
+            self._poll_failures.pop(uuid, None)
+            task.cancel()
+            cancelled.append(task)
+
+        self._update_request_spacing()
+        if not self._stopping:
+            for spk in self.receivers:
+                uuid = str(spk["uuid"])
+                task = self._tasks.get(uuid)
+                if task is None or task.done():
+                    self._tasks.pop(uuid, None)
+                    self._poll_failures[uuid] = 0
+                    self._start_poll_task(spk)
+            # 原先按较少音箱预约的下一请求可能还很远，按新间隔收回，避免重开设备等太久。
+            self._next_request_at = min(
+                self._next_request_at, time.monotonic() + self._request_spacing
+            )
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
+
+        self.notify()
+        _LOGGER.info(
+            "收音范围已即时更新：监听 %d/%d 台音箱（无需重载集成）",
+            len(self.receivers), len(self.speakers),
+        )
 
     def notify(self) -> None:
         for cb in list(self.listeners):

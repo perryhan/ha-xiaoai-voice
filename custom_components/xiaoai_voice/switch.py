@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -57,6 +57,17 @@ class ReceiveSwitch(SwitchEntity):
     def available(self) -> bool:
         return self._online()
 
+    async def async_added_to_hass(self) -> None:
+        self.runtime.listeners.append(self._handle_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._handle_update in self.runtime.listeners:
+            self.runtime.listeners.remove(self._handle_update)
+
+    @callback
+    def _handle_update(self) -> None:
+        self.async_write_ha_state()
+
     @property
     def is_on(self) -> bool:
         if not self._online():
@@ -94,7 +105,7 @@ class ReceiveSwitch(SwitchEntity):
             raise HomeAssistantError(err.message) from err
         if not changed:
             return
-        # 只改 receive_uuids 一项；条目 update listener 统一重载一次。
+        # 只改 receive_uuids 一项；条目 update listener 会原地更新轮询任务。
         self.hass.config_entries.async_update_entry(
             self.runtime.entry, options=options
         )

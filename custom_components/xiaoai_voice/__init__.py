@@ -40,6 +40,7 @@ from .const import (
     sync_speakers_from_devices,
 )
 from .engine import VoiceEngine
+from .control_logic import async_handle_entry_update
 from . import panel as voice_panel
 from . import auto_dashboard as voice_auto_dashboard
 from . import services as voice_services
@@ -75,6 +76,8 @@ class XiaoaiRuntime:
     speakers: list[dict] = field(default_factory=list)
     last_seen_ms: int = 0
     engine: VoiceEngine | None = None
+    # 上次生效的条目 options；用于区分“只改收音范围”和需要整条重载的设置。
+    applied_options: dict = field(default_factory=dict)
 
     # ---------------- 供实体读取的只读视图 ----------------
     @property
@@ -221,6 +224,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # v0.8 起不再新建页面：新安装直接用原生实体。升级安装只对 v0.7 引导
     # 记录指向、且仍是原始单卡模板的页面隐藏侧栏入口一次（不删除、不覆盖）。
     await voice_auto_dashboard.async_retire_legacy_dashboard(hass)
+    runtime.applied_options = dict(entry.options)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
     _LOGGER.info(
@@ -241,4 +245,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
+    runtime: XiaoaiRuntime | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    # 收音开关只影响轮询任务：原地增删这几台协程，不卸载实体平台，这样所有
+    # 开关/传感器不会短暂变成 unavailable（界面整组闪灭）；其余设置仍完整重载。
+    await async_handle_entry_update(hass, entry, runtime)

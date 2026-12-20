@@ -138,6 +138,33 @@ def updated_receive(
     return {**options, CONF_RECEIVE_UUIDS: ordered}, True
 
 
+def options_update_kind(previous: dict, current: dict) -> str:
+    """分类条目 options 的变化：只改收音时可热更新，其余变化仍完整重载。"""
+    changed = {
+        key
+        for key in previous.keys() | current.keys()
+        if previous.get(key) != current.get(key)
+    }
+    return "receive" if changed == {CONF_RECEIVE_UUIDS} else "reload"
+
+
+async def async_handle_entry_update(hass: Any, entry: Any, runtime: Any) -> None:
+    """处理配置条目更新：只改收音则原地更新引擎，其余情况完整重载。"""
+    engine = getattr(runtime, "engine", None) if runtime is not None else None
+    previous = getattr(runtime, "applied_options", None) if runtime is not None else None
+    if engine is not None and isinstance(previous, dict):
+        current = dict(entry.options)
+        if options_update_kind(previous, current) == "receive":
+            runtime.applied_options = current
+            await engine.async_set_receive_uuids(
+                resolve_receive_uuids(
+                    runtime.speakers, current.get(CONF_RECEIVE_UUIDS)
+                )
+            )
+            return
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 def resolve_test_speaker(speakers: list[dict], value: object) -> tuple[dict, str]:
     """逐台试音的目标解析；返回在线音箱字典与界面标签。"""
     index = speaker_index_for_selection(speakers, value)
@@ -196,8 +223,10 @@ async def async_test_speaker(runtime: Any, value: object) -> dict[str, Any]:
 
 __all__ = [
     "ControlError",
+    "async_handle_entry_update",
     "async_test_speaker",
     "is_receiving",
+    "options_update_kind",
     "receive_uuids",
     "reply_label",
     "resolve_test_speaker",
