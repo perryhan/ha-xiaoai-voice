@@ -47,7 +47,7 @@ from .xiaomi import api
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["sensor", "select", "button"]
+PLATFORMS = ["sensor", "select", "button", "switch"]
 
 
 def _apply_env_bases() -> None:
@@ -213,16 +213,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await voice_services.async_register(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     voice_panel.async_register_websocket(hass)
-    frontend_registered = False
     try:
         await voice_panel.async_register_frontend(hass)
-        frontend_registered = True
     except Exception:  # noqa: BLE001
         # 卡片脚本或前端注册异常不应拖垮已经就绪的语音轮询/服务。
         _LOGGER.exception("注册小爱语音桥仪表盘卡片失败（语音桥本体仍会继续工作）")
-    if frontend_registered:
-        # 首次安装的自动建盘只发生一次；已有页面或用户修改/删除都不会被覆盖或重建。
-        await voice_auto_dashboard.async_ensure_dashboard(hass)
+    # v0.8 起不再新建页面：新安装直接用原生实体。升级安装只对 v0.7 引导
+    # 记录指向、且仍是原始单卡模板的页面隐藏侧栏入口一次（不删除、不覆盖）。
+    await voice_auto_dashboard.async_retire_legacy_dashboard(hass)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 
     _LOGGER.info(

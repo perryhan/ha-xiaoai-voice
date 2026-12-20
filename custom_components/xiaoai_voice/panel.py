@@ -23,13 +23,11 @@ from .const import (
     CONF_REPLY_DID,
     DOMAIN,
     NAME,
-    speaker_labels,
-    speaker_uuid_for_id,
 )
+from .control_logic import async_test_speaker
 from .panel_logic import (
     PanelError,
     build_entry_payload,
-    test_phrase,
     validate_panel_settings,
 )
 
@@ -180,41 +178,9 @@ async def websocket_test_speaker(
         return
     try:
         runtime = _get_runtime(hass, msg.get("entry_id"))
-        uuid = speaker_uuid_for_id(runtime.speakers, msg["speaker_uuid"])
-        if not uuid:
-            raise PanelError("speaker_not_found", "找不到这台在线音箱，请刷新后重试。")
-        index = next(
-            i for i, item in enumerate(runtime.speakers) if item.get("uuid") == uuid
-        )
-        label = speaker_labels(runtime.speakers)[index]
-        speaker = runtime.speakers[index]
-        phrase = test_phrase(label)
-        ok = False
-        try:
-            ok = bool(await runtime.engine.speaker.say(speaker, phrase))
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("给 %s 发试音失败：%s", label, err)
-        if not ok:
-            connection.send_result(
-                msg["id"],
-                {
-                    "ok": False,
-                    "speaker_uuid": uuid,
-                    "label": label,
-                    "message": "这台音箱没有成功发声，请稍后重试。",
-                },
-            )
-            return
-        _LOGGER.info("面板逐台试音已发送：%s", label)
-        connection.send_result(
-            msg["id"],
-            {
-                "ok": True,
-                "speaker_uuid": uuid,
-                "label": label,
-                "message": "试音语音已发给这台音箱，请留意它发声。",
-            },
-        )
+        # 与原生“试音 · 某台音箱”按钮走同一实现，不改任何配置。
+        result = await async_test_speaker(runtime, msg["speaker_uuid"])
+        connection.send_result(msg["id"], result)
     except PanelError as err:
         # 音箱掉线属于可恢复的业务失败；仍用 result 返回，面板能直接展示原因。
         connection.send_result(

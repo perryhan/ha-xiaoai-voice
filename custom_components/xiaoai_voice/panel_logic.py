@@ -21,15 +21,10 @@ from .const import (
     speaker_labels,
     speaker_uuid_for_id,
 )
+from .control_logic import ControlError, test_phrase
 
-
-class PanelError(ValueError):
-    """可直接回给前端的校验错误。"""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+# 保留旧类名供 v0.5–v0.7 的卡片接口和测试引用；异常对象与原生控件同源。
+PanelError = ControlError
 
 
 def validate_panel_settings(
@@ -151,12 +146,6 @@ def build_entry_payload(entry: Any, runtime: Any, version: str) -> dict:
             "interval": float(interval),
         },
     }
-
-
-def test_phrase(label: str) -> str:
-    """逐台试音时直接念出可区分的界面名称。"""
-    name = (label or "这台音箱").strip()
-    return f"{name}，试音正常。"
 
 
 __all__ = [
