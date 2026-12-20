@@ -3,12 +3,12 @@
   "name": "小爱语音桥",
   "codeowners": ["@perryhan"],
   "config_flow": true,
+  "dependencies": ["frontend", "http", "lovelace"],
   "documentation": "https://github.com/perryhan/ha-xiaoai-voice",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "single_config_entry": true,
   "issue_tracker": "https://github.com/perryhan/ha-xiaoai-voice/issues",
-  "dependencies": ["frontend", "http", "lovelace"],
   "requirements": [],
+  "single_config_entry": true,
   "version": "0.9.3"
 }
