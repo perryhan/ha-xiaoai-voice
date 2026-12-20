@@ -66,6 +66,23 @@ class _Base(SensorEntity):
         return speaker_labels(self.runtime.speakers)
 
     @property
+    def _monitored(self) -> list[dict]:
+        """Current receivers from the running engine; older test stubs default to all online."""
+        engine = self.runtime.engine
+        receivers = getattr(engine, "receivers", None) if engine is not None else None
+        return list(receivers) if receivers is not None else list(self.runtime.speakers)
+
+    @property
+    def _monitored_speakers(self) -> list[str]:
+        """Filter the full online labels so duplicate names keep their original numbering."""
+        monitored_ids = {str(s.get("uuid")) for s in self._monitored}
+        return [
+            label
+            for speaker, label in zip(self.runtime.speakers, self._speakers)
+            if str(speaker.get("uuid")) in monitored_ids
+        ]
+
+    @property
     def _reply_speaker(self) -> str:
         speakers = self.runtime.speakers
         want = str(
@@ -107,7 +124,7 @@ class SpeakerCountSensor(_Base):
 
     @property
     def native_value(self):
-        return len(self.runtime.speakers)
+        return len(self._monitored)
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -115,7 +132,7 @@ class SpeakerCountSensor(_Base):
         mode = normalize_mode(self.runtime.entry.options.get(CONF_MODE, MODE_SELECT))
         attrs.update(
             {
-                "monitored_speakers": self._speakers,
+                "monitored_speakers": self._monitored_speakers,
                 "reply_speaker": self._reply_speaker,
                 "mode_label": MODE_UI_LABELS.get(mode, mode),
             }
