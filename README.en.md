@@ -15,14 +15,14 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 
 ### Home Assistant 2026.12 and newer (built-in Marketplace)
 
-1. Open **Marketplace → Browse → Add from GitHub link** (top right) and paste `https://github.com/perryhan/ha-xiaoai-voice`.
+1. If this repository was already added to this Home Assistant instance, simply open **Marketplace → Browse**, search for **Xiaoai Voice / 小爱语音桥**, install it and skip to step 3. For a first-time setup, open **Marketplace → Browse → Add from GitHub link** (top right) and paste `https://github.com/perryhan/ha-xiaoai-voice`.
 2. The first time you use Marketplace you must accept the risk notice. Adding a custom repository also requires connecting GitHub as prompted (open `https://github.com/login/device`, enter the one-time code and authorize). This is a requirement of Home Assistant's official Marketplace; it only reads public information and never gives this integration access to your GitHub account.
 3. Find **Xiaoai Voice (小爱语音桥)** in the list, install it and restart Home Assistant.
 4. **Settings → Devices & services → Add integration → Xiaoai Voice** and choose a sign-in method:
    - **QR sign-in (recommended)**: the dialog shows the official Xiaomi login QR image. Follow Xiaomi's tip (on a Xiaomi phone, open Settings → Mi Account → scan) or use another scanner, then confirm on the phone. The integration polls the login status; **after confirmation it exchanges the token and finishes automatically — no manual submit**.
    - **Account and password**: enter your Xiaomi account (phone number, email or Mi ID) and password. The password is used only for this sign-in and is not stored. If Xiaomi asks for SMS/email two-factor verification or an image captcha, the dialog asks you to use QR sign-in instead.
 
-> This repository is not in the Marketplace default catalog yet, so for now use the **Add from GitHub link** custom-repository entry.
+> Once added, the repository stays in Marketplace and can be found by searching for **Xiaoai Voice / 小爱语音桥**. On a fresh instance that does not show it in the default list yet, add it once via **Add from GitHub link** above. After a browser refresh, Home Assistant checks this repository for new versions automatically.
 
 ### Older Home Assistant releases (HACS custom repository)
 
@@ -83,9 +83,6 @@ A service `xiaoai_voice.say` is also provided so automations can make the speake
 **Do I have to give it my account password?**
 No. You can simply scan the QR code and confirm on your phone, or choose account-and-password sign-in in the dialog. Either credential is used only to obtain a token from Xiaomi; the password is never stored. Tokens are stored only in your own Home Assistant configuration and are never uploaded anywhere else.
 
-**Why am I seeing another QR code when the integration is already added?**
-Starting with 0.6.1 the integration allows only one config entry. If one already exists, Home Assistant stops the duplicate add before opening a sign-in dialog, so you are not asked to scan again. To review or change the existing instance, open **Settings → Devices & services → Xiaoai Voice**.
-
 **The QR code is not recognized / sign-in does not finish. What should I try?**
 Make sure you are scanning the image returned by Xiaomi's official endpoint, not the old QR that re-encoded a link (fixed in 0.4.1). On a Xiaomi phone, try Settings → Mi Account, or your system camera. If one app cannot read it, try another scanner or close the dialog and use account-and-password sign-in.
 
@@ -98,17 +95,17 @@ Every phrase is matched against the names and aliases in the Home Assistant enti
 **How often does it poll?**
 By default all listening speakers share a budget of about 10 lightweight conversation-history requests per second, and only the speakers whose **收音 · speaker name** switch is on are polled. The budget is shared fairly: **with a single speaker, it gets the whole budget and responds fastest**; with several speakers, each one is polled less often, but total requests do not grow with the speaker count. If one speaker times out, fails or is rate-limited, **only that speaker backs off independently** (0.5, 1, 2, 4, up to 5 seconds), while healthy speakers keep polling. If the cloud explicitly returns `Retry-After`, that delay is respected up to 60 seconds. A failed speaker returns to the normal pace after recovery. These are unofficial endpoints; use at your own discretion.
 
-**Will restarting Home Assistant re-run old commands?**
-No. Since 0.4.6, every startup or reload treats existing conversation history as a read-only baseline and never executes it; only commands that appear afterward are handled. Late-arriving records from before the restart are also rejected by timestamp. If you are on 0.4.5 or older, restarting or saving integration options may re-run recent history commands — please upgrade to 0.4.6.
-
 **Will my tokens appear in the logs?**
 No. Tokens are never logged, and the repository contains no account, key or device IDs.
 
 **Does it need an add-on or an external service?**
 No. The integration runs inside the Home Assistant process; it only needs outbound access to Xiaomi cloud.
 
+**I can already find it in Marketplace / HACS. Do I still need to add the repository?**
+If this Home Assistant instance already has this repository added, Marketplace / HACS can find **Xiaoai Voice / 小爱语音桥** by search, and you do not need to add it again. On a fresh instance that has never added it, add it once via **Add from GitHub link** or HACS **Custom repositories** as described above. The repository is not in the default catalog yet; it appears in search because it has been added as a custom repository. If it does not show up right after adding, refresh the page or restart Home Assistant.
+
 **Why does adding a custom repository ask me to connect GitHub?**
-Home Assistant's built-in Marketplace only needs the GitHub connection to add custom repositories and fetch their updates; browsing and installing from the default catalog works without GitHub. If you are on an older release, HACS' **Custom repositories** flow is the alternative.
+Home Assistant's built-in Marketplace only needs the GitHub connection to add custom repositories and fetch their updates; browsing and installing from the default catalog works without GitHub. Once the repository has been added, you can search Marketplace directly and do not need to add it again. The connection uses GitHub's device authorization flow; this integration never receives access to your GitHub account. If you are on an older release, HACS' **Custom repositories** flow is the alternative.
 
 **Can it work completely offline / locally?**
 No, it relies on Xiaomi's cloud conversation records and TTS.
