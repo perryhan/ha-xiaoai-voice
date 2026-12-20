@@ -102,17 +102,85 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._qr_base = ""
         self._username = ""
 
-    # ---------- 第一步：选择登录方式 ----------
+    # ---------- 第一步：已有账号先列账号，新账号再登录 ----------
     async def async_step_user(self, user_input=None) -> FlowResult:
-        """提供「扫码登录」和「账号密码登录」两种方式。"""
-        # 正常由 manifest 的 single_config_entry 在启动流程前拦截；这里再做
-        # 一次防线，避免旧版 Home Assistant 或直接调用步骤时又让用户扫码。
-        if self._async_current_entries():
-            return self.async_abort(reason="already_configured")
+        """首装直接登录；已有账号时先展示账号列表，由用户决定查看还是新增。"""
+        entries = self._async_current_entries()
+        if entries:
+            return self._accounts_menu(entries)
+        return self._login_menu()
+
+    def _login_menu(self) -> FlowResult:
         return self.async_show_menu(
             step_id="user",
             menu_options=["qr", "password"],
         )
+
+    def _accounts_menu(self, entries) -> FlowResult:
+        """给每个已有账号一个可点选项，另设一个明确的「添加新账号」入口。
+
+        Home Assistant 的菜单支持 {step_id: 标签} 字典，并在选择后调用
+        ``async_step_<step_id>``。这里按条目动态挂上只读说明步骤；不会自动
+        触发登录，也不会把已有账号当成新账号再次添加。
+        """
+        menu_options: dict[str, str] = {}
+        for entry in entries:
+            account = str(
+                entry.data.get(CONF_USER_ID) or entry.unique_id or "未知账号"
+            )
+            speakers = entry.data.get(CONF_SPEAKERS) or []
+            key = f"account_{entry.entry_id}"
+
+            async def _show_existing(user_input=None, selected=entry) -> FlowResult:
+                current = next(
+                    (
+                        item
+                        for item in self._async_current_entries()
+                        if item.entry_id == selected.entry_id
+                    ),
+                    None,
+                )
+                if current is None:
+                    return await self.async_step_user()
+                return self._existing_account_form(current)
+
+            setattr(self, f"async_step_{key}", _show_existing)
+            menu_options[key] = f"已有账号 · {account}（{len(speakers)} 台音箱）"
+        menu_options["add_account"] = "＋ 添加新的小米账号"
+        return self.async_show_menu(
+            step_id="accounts",
+            menu_options=menu_options,
+            description_placeholders={"count": str(len(entries))},
+        )
+
+    async def async_step_accounts(self, user_input=None) -> FlowResult:
+        """Render the current account menu; HA requires a method for every shown step."""
+        entries = self._async_current_entries()
+        if not entries:
+            return self._login_menu()
+        return self._accounts_menu(entries)
+
+    async def async_step_add_account(self, user_input=None) -> FlowResult:
+        """用户明确选择添加新账号后，才进入扫码/账号密码登录。"""
+        return self._login_menu()
+
+    def _existing_account_form(self, entry) -> FlowResult:
+        account = str(
+            entry.data.get(CONF_USER_ID) or entry.unique_id or "未知账号"
+        )
+        speakers = entry.data.get(CONF_SPEAKERS) or []
+        return self.async_show_form(
+            step_id="existing_account",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "account": account,
+                "speaker_count": str(len(speakers)),
+            },
+        )
+
+    async def async_step_existing_account(self, user_input=None) -> FlowResult:
+        """说明页的「返回账号列表」按钮。"""
+        return await self.async_step_user()
 
     # ---------- 扫码登录：对话框直接显示官方二维码，自动轮询状态 ----------
     async def async_step_qr(self, user_input=None) -> FlowResult:
@@ -298,11 +366,21 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     # ---------- 自动完成：接管账号下所有小爱音箱 ----------
     async def async_step_finish(self, user_input=None) -> FlowResult:
-        session = async_get_clientsession(self.hass)
         now = time.time()
+        user_id = str(self._who["user_id"])
+        # 一个配置条目 = 一个小米账号。同账号不重复添加；不同账号可各自新增。
+        await self.async_set_unique_id(user_id)
+        self._abort_if_unique_id_configured()
+        # 兼容早期可能没有写入 unique_id 的条目，仍按已保存的账号 ID 去重。
+        if any(
+            str(existing.data.get(CONF_USER_ID) or "") == user_id
+            for existing in self._async_current_entries()
+        ):
+            return self.async_abort(reason="already_configured")
+        session = async_get_clientsession(self.hass)
         mini = api.MiniSession(
             session,
-            user_id=str(self._who["user_id"]),
+            user_id=user_id,
             pass_token=self._who["pass_token"],
             device_id=self._who["device_id"],
             ssecurity=self._who["ssecurity"],
@@ -332,13 +410,11 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
             for d in devices
         ]
-        await self.async_set_unique_id(str(self._who["user_id"]))
-        self._abort_if_unique_id_configured()
         now = time.time()
         return self.async_create_entry(
-            title=f"小爱语音桥 · {self._who['user_id']}",
+            title=f"小爱语音桥 · {user_id}",
             data={
-                CONF_USER_ID: str(self._who["user_id"]),
+                CONF_USER_ID: user_id,
                 CONF_PASS_TOKEN: self._who["pass_token"],
                 CONF_DEVICE_ID: self._who["device_id"],
                 CONF_SSECURITY: mini.ssecurity,

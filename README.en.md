@@ -18,9 +18,14 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 1. If this repository was already added to this Home Assistant instance, simply open **Marketplace → Browse**, search for **Xiaoai Voice / 小爱语音桥**, install it and skip to step 3. For a first-time setup, open **Marketplace → Browse → Add from GitHub link** (top right) and paste `https://github.com/perryhan/ha-xiaoai-voice`.
 2. The first time you use Marketplace you must accept the risk notice. Adding a custom repository also requires connecting GitHub as prompted (open `https://github.com/login/device`, enter the one-time code and authorize). This is a requirement of Home Assistant's official Marketplace; it only reads public information and never gives this integration access to your GitHub account.
 3. Find **Xiaoai Voice (小爱语音桥)** in the list, install it and restart Home Assistant.
-4. **Settings → Devices & services → Add integration → Xiaoai Voice** and choose a sign-in method:
+4. **Settings → Devices & services → Add integration → Xiaoai Voice**. On the first setup you choose a sign-in method directly:
    - **QR sign-in (recommended)**: the dialog shows the official Xiaomi login QR image. Follow Xiaomi's tip (on a Xiaomi phone, open Settings → Mi Account → scan) or use another scanner, then confirm on the phone. The integration polls the login status; **after confirmation it exchanges the token and finishes automatically — no manual submit**.
    - **Account and password**: enter your Xiaomi account (phone number, email or Mi ID) and password. The password is used only for this sign-in and is not stored. If Xiaomi asks for SMS/email two-factor verification or an image captcha, the dialog asks you to use QR sign-in instead.
+
+If you already have a Xiaomi account configured, opening **Add integration** again first shows your **existing accounts**. Each Xiaomi account is a separate config entry, labelled with its account ID and number of speakers:
+
+- Selecting an existing account only shows a read-only explanation for that account. It does not sign in again, add a duplicate or change its devices or settings.
+- Select **＋ 添加新的小米账号** (Add a new Xiaomi account) to reach the QR / password sign-in above and create a separate new entry. Signing in with an account that is already configured is rejected before any request is sent to Xiaomi cloud.
 
 > Once added, the repository stays in Marketplace and can be found by searching for **Xiaoai Voice / 小爱语音桥**. On a fresh instance that does not show it in the default list yet, add it once via **Add from GitHub link** above. After a browser refresh, Home Assistant checks this repository for new versions automatically.
 
@@ -46,6 +51,8 @@ Choose one of three modes in **Settings → Devices & services → Xiaoai Voice 
 | Silent takeover | Still execute recognised commands, but never speak a reply |
 
 In the same dialog you can pick which Xiaoai speaker should speak the replies and which speakers it should listen to. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
+
+Starting with 0.10.0 you can add multiple Xiaomi accounts. One config entry represents one Xiaomi account, with its own credentials, devices and entities, listening tasks and settings. Listening, reply-speaker and test controls are not shared between accounts. The account ID appears in the configuration menu and in the control panel header. Existing single-account installations keep their original entry after upgrading — no need to sign in again.
 
 ### Native controls in Overview (0.8.0+)
 

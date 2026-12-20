@@ -10,6 +10,7 @@ from .const import (
     CONF_RECEIVE_UUIDS,
     CONF_REPLY_DID,
     CONF_SPEAKERS,
+    CONF_USER_ID,
     DEFAULT_INTERVAL,
     MODE_DESCRIPTIONS,
     MODE_LABELS,
@@ -62,7 +63,7 @@ def validate_panel_settings(
 
 
 def build_entry_payload(entry: Any, runtime: Any, version: str) -> dict:
-    """给前端的一份配置快照；不包含账号、token 或云端密钥。"""
+    """给前端的一份配置快照；包含用于区分条目的账号 ID，不含 token 或密钥。"""
     engine = runtime.engine
     configured = list(entry.data.get(CONF_SPEAKERS) or [])
     if not configured:
@@ -122,6 +123,9 @@ def build_entry_payload(entry: Any, runtime: Any, version: str) -> dict:
     )
     return {
         "entry_id": entry.entry_id,
+        "account": str(
+            entry.data.get(CONF_USER_ID) or getattr(entry, "unique_id", "") or ""
+        ),
         "version": version,
         "loaded": engine is not None,
         "engine_token": f"{id(engine)}-{getattr(engine, 'started_ms', 0)}" if engine else "",

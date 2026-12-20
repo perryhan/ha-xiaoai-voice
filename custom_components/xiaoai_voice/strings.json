@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "小爱语音桥 · 选择登录方式",
-        "description": "登录信息只保存在这台 Home Assistant 上。",
+        "description": "每个小米账号独立登录、独立管理。登录信息只保存在这台 Home Assistant 上。",
         "menu_options": {
           "qr": "扫码登录（推荐）",
           "password": "账号密码登录"
@@ -25,6 +25,15 @@
           "password": "密码"
         },
         "submit": "登录"
+      },
+      "accounts": {
+        "title": "小爱语音桥 · 选择小米账号",
+        "description": "这台 Home Assistant 已添加 {count} 个小米账号。\n\n每个小米账号都是独立条目：登录凭证、音箱、实体和设置只属于该账号，互不共用。\n\n点下面的已有账号可以查看说明；要接入另一个小米账号，请点「＋ 添加新的小米账号」并登录。"
+      },
+      "existing_account": {
+        "title": "这是已有小米账号：{account}",
+        "description": "你点的是已经添加过的 **小米账号 {account}**，当前配置了 {speaker_count} 台音箱。\n\n小爱语音桥按小米账号分别管理：每个账号都是独立条目，登录凭证、音箱、实体和设置只属于这个账号，互不共用。\n\n这个账号不需要重复添加。要调整它的收音、回话或工作模式，请返回后在「小爱语音桥 · {account}」条目或卡片里操作。\n\n如果要接入另一个小米账号，请点下面的「返回账号列表」，再选择「＋ 添加新的小米账号」。",
+        "submit": "返回账号列表"
       }
     },
     "progress": {
@@ -46,7 +55,7 @@
       "qr_request_failed": "无法向小米申请二维码，请检查 Home Assistant 能否访问小米云。",
       "speaker_list_failed": "拉取音箱列表失败，请稍后重试。",
       "no_speaker": "这个小米账号下没有可用的小爱音箱。",
-      "already_configured": "这个账号已经添加过了。",
+      "already_configured": "这个小米账号已经添加过了。每个小米账号是独立条目，请返回账号列表选择已有账号，无需重复添加。",
       "unknown": "未知错误，请重新添加。"
     }
   },

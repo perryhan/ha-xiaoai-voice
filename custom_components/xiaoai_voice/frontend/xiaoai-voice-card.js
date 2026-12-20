@@ -453,18 +453,23 @@ class XiaoaiVoiceCard extends HTMLElement {
     const canSave = this._dirty && !this._saving && !invalid;
     const counters = entry.counters || {};
     const pollHint = this._pollHint(entry, recvCount, online.length);
+    const entryOptions = (this._data.entries || [])
+      .map((item) => {
+        const identity = item.account
+          ? `小米账号 ${item.account}`
+          : `条目 ${item.entry_id.slice(0, 8)}…`;
+        const onlineCount = Number(item.online_count || 0);
+        const configuredCount = Number(item.configured_count || 0);
+        return `<option value="${escapeHtml(item.entry_id)}" ${
+          item.entry_id === entry.entry_id ? "selected" : ""
+        }>${escapeHtml(identity)} · ${onlineCount}/${configuredCount} 台在线</option>`;
+      })
+      .join("");
     const entryPicker =
       (this._data.entries || []).length > 1
-        ? `<label class="entry-picker">管理条目
+        ? `<label class="entry-picker">管理账号
              <select data-role="entry">
-               ${this._data.entries
-                 .map(
-                   (item) =>
-                     `<option value="${escapeHtml(item.entry_id)}" ${
-                       item.entry_id === entry.entry_id ? "selected" : ""
-                     }>${escapeHtml(item.entry_id.slice(0, 8))}…</option>`,
-                 )
-                 .join("")}
+               ${entryOptions}
              </select>
            </label>`
         : "";
@@ -487,6 +492,7 @@ class XiaoaiVoiceCard extends HTMLElement {
           ${entryPicker}
         </div>
         <div class="chips" aria-label="当前已生效的设置摘要">
+          <span class="chip">小米账号 <b>${escapeHtml(entry.account || "未提供")}</b></span>
           <span class="chip"><span class="dot ${online.length ? "ok" : "off"}"></span>${online.length} 台在线</span>
           <span class="chip">监听 <b>${recvCount}</b> / ${online.length} 台</span>
           <span class="chip">回话 <b>${escapeHtml(replyLabel)}</b></span>
