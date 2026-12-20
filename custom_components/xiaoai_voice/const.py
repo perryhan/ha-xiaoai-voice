@@ -17,11 +17,6 @@ CONF_REPLY_DID = "reply_did"
 CONF_RECEIVE_UUIDS = "receive_uuids"
 CONF_INTERVAL = "interval"
 CONF_MODE = "mode"
-# 内部迁移标记：旧版默认开启的两条诊断传感器已按 0.9.0 的默认值停用一次。
-CONF_DIAGNOSTIC_SENSORS_PRUNED = "diagnostic_sensors_pruned_v1"
-# 内部迁移标记：两个手动调试按钮已按 0.9.1 的默认值停用一次。
-CONF_DEBUG_BUTTONS_PRUNED = "debug_buttons_pruned_v1"
-
 # ---- 模式 ----
 MODE_SELECT = "select"
 MODE_ALL = "all"

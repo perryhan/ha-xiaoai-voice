@@ -41,6 +41,7 @@ from .const import (
 )
 from .engine import VoiceEngine
 from .control_logic import async_handle_entry_update
+from .legacy_entities import async_remove_legacy_entities
 from . import panel as voice_panel
 from . import auto_dashboard as voice_auto_dashboard
 from . import services as voice_services
@@ -214,6 +215,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
     await voice_services.async_register(hass)
+    removed = async_remove_legacy_entities(hass, entry)
+    if removed:
+        _LOGGER.info("已从实体注册表移除 %d 个旧版停用实体", removed)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     voice_panel.async_register_websocket(hass)
     try:
