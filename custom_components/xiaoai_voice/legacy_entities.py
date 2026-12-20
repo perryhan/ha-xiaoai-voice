@@ -32,12 +32,22 @@ def async_remove_legacy_entities(hass: HomeAssistant, entry: ConfigEntry) -> int
 
         registry = er.async_get(hass)
         obsolete = legacy_unique_ids(entry.entry_id)
+        # 直接遍历实体表，不依赖按 config_entry_id 建的二级索引：旧记录即使
+        # 索引缺失或元数据不完整，只要 platform + unique_id 精确匹配就清理。
+        all_entries = list(registry.entities.values())
+        matched = [
+            registered
+            for registered in all_entries
+            if registered.platform == DOMAIN and registered.unique_id in obsolete
+        ]
+        _LOGGER.debug(
+            "旧版实体清理检查：条目 %s，注册表 %d 条，命中 %d 条",
+            entry.entry_id,
+            len(all_entries),
+            len(matched),
+        )
         removed = 0
-        for registered in list(
-            er.async_entries_for_config_entry(registry, entry.entry_id)
-        ):
-            if registered.platform != DOMAIN or registered.unique_id not in obsolete:
-                continue
+        for registered in matched:
             try:
                 registry.async_remove(registered.entity_id)
                 removed += 1
