@@ -99,8 +99,10 @@ class Speaker:
     async def say(self, spk: dict, text: str, *, preempt=None) -> bool:
         """说话：先掐小爱，再用 MIoT Play Text 发我们的回复。
 
-        preempt 是指令到达时已经启动的抢跑任务。回话直接等它完成，
-        不重复发 stop；手动试音没有 preempt 时才在这里发起一次快速抢占。
+        preempt 是指令到达时已经启动的抢跑任务。实测 PlayText 会抢占当前音频，
+        先发出的 UBUS 掐断即使晚一点才返回，也不会切掉随后开始的回复。因此回话
+        只复用这次已发出的抢占，不再等它的网络回执就立即 PlayText；否则设备动作
+        明明已经完成，仍要白白等一次云端往返。手动试音没有 preempt，保持原路径。
         """
         text = (text if isinstance(text, str) else str(text or "")).strip()
         if not text:
@@ -110,12 +112,8 @@ class Speaker:
             # 播放的回复误判为小爱的原生回答并掐掉。
             self._speaking_until = time.monotonic() + REPLY_GUARD_SEC + 0.22 * len(text)
             if preempt is not None:
-                try:
-                    await asyncio.shield(preempt)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("首轮掐断任务异常：%s；继续尝试回话", err)
+                # 抢占请求已经发出；只负责收走异常，回话关键路径不等它。
+                preempt.add_done_callback(self._preempt_done)
             else:
                 await self.stop(spk, verify=False)
             ok = False
@@ -140,6 +138,15 @@ class Speaker:
                 except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
                     _LOGGER.warning("MIoT 发声失败：%s", err)
             if not ok:
+                # 只有改走 UBUS TTS 时才需要先收束抢占，避免迟到的 stop 把兜底
+                # 发声也一起切掉。正常的 MIoT 路径已经先开始播放了。
+                if preempt is not None:
+                    try:
+                        await asyncio.shield(preempt)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
                 try:
                     result = await asyncio.wait_for(self.mina.speak(spk["uuid"], text), timeout=8.0)
                     ok = (result.get("data") or {}).get("code") == 0
@@ -147,6 +154,15 @@ class Speaker:
                 except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
                     _LOGGER.warning("ubus 发声失败：%s", err)
             return ok
+
+    @staticmethod
+    def _preempt_done(task: asyncio.Future) -> None:
+        """不阻塞回话也要读取抢占结果，避免未取回的任务异常变成警告。"""
+        if task.cancelled():
+            return
+        err = task.exception()
+        if err is not None:
+            _LOGGER.debug("首轮掐断任务异常：%s；回话不受影响", err)
 
     # ---------------------------------------------------------------- 看门狗
     def new_generation(self) -> int:
