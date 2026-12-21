@@ -28,6 +28,7 @@ from .xiaomi.api import ConversationError, MinaClient, MiotClient
 _LOGGER = logging.getLogger(__name__)
 
 VERIFY_WAIT = 0.5
+VERIFY_POLL_INTERVAL = 0.03
 UNAVAILABLE = ("unavailable", "unknown", None)
 # 启动时先读一次历史建立基线；时间戳早于启动时刻太多的迟到记录也不再执行。
 # 宁可漏掉重启瞬间的一条指令，也绝不把已经执行过的旧指令再执行一遍。
@@ -328,13 +329,14 @@ class VoiceEngine:
 
         gen = self.speaker.new_generation()
         target = self._reply_speaker(spk)
-        # 收到就掐：小爱通常在 1 秒内起播
-        self._schedule(self.speaker.arrival(target))
+        # 收到就掐：小爱通常在 1 秒内起播。保留这个抢跑任务，回话时直接复用，
+        # 不再在动作执行完后再发一遍 stop。
+        preempt = self._schedule(self.speaker.arrival(target))
 
         kind, payload = self.matcher.route(text)
         if kind == "say":
             if not silent:
-                await self._say(target, payload)
+                await self._say(target, payload, preempt=preempt)
             self._schedule(self.speaker.after(target, gen))
             return
 
@@ -348,7 +350,7 @@ class VoiceEngine:
             else:
                 self.counters["acted"] += 1
             if not silent:
-                await self._say(target, reply)
+                await self._say(target, reply, preempt=preempt)
             else:
                 _LOGGER.debug("[silent] 已执行：%s -> %s", text, reply)
             self._schedule(self.speaker.after(target, gen))
@@ -358,7 +360,7 @@ class VoiceEngine:
         speech = await self._ask_home_assistant(text)
         if speech:
             if not silent:
-                await self._say(target, speech)
+                await self._say(target, speech, preempt=preempt)
             else:
                 _LOGGER.debug("[silent] HA 已处理（不回话）：%s", text)
             self._schedule(self.speaker.after(target, gen))
@@ -371,14 +373,14 @@ class VoiceEngine:
 
         if self.mode == MODE_ALL:
             # 全接管：不管小爱原来怎么答，都由我们收口，绝不沉默
-            await self._say(target, "这个指令我还不认识。")
+            await self._say(target, "这个指令我还不认识。", preempt=preempt)
             self._schedule(self.speaker.after(target, gen))
             return
 
         # 选择接管：我们掐了却没有下文 → 用小爱自己的原答案补上，避免"哑巴执行"
         answer = self._answer_text(rec)
         if answer:
-            await self._say(target, answer)
+            await self._say(target, answer, preempt=preempt)
         else:
             _LOGGER.warning(
                 "掐断了小爱但没有可回的话（HA 没给意图结果，记录里也没有原生答案）：%s",
@@ -406,10 +408,10 @@ class VoiceEngine:
         # 配置里存的是 MiNA 的 uuid；同时兼容老条目可能存过的数字 miot did。
         return find_speaker_by_id(self.speakers, self.reply_did) or spk
 
-    async def _say(self, spk: dict, text: str) -> None:
+    async def _say(self, spk: dict, text: str, *, preempt=None) -> None:
         if not text:
             return
-        ok = await self.speaker.say(spk, text)
+        ok = await self.speaker.say(spk, text, preempt=preempt)
         if ok:
             self.counters["spoke"] += 1
             self.notify()
@@ -417,6 +419,19 @@ class VoiceEngine:
     async def _state(self, entity_id: str):
         state = self.hass.states.get(entity_id)
         return None if state is None else state.state
+
+    async def _wait_state(self, entity_id: str, expected: str, timeout: float):
+        """短间隔确认目标状态；一旦到位立即返回，不再固定等满 0.5 秒。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            current = await self._state(entity_id)
+            if current == expected:
+                return current
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return current
+            await asyncio.sleep(min(VERIFY_POLL_INTERVAL, remaining))
 
     async def _turn(self, dev: dict, on: bool) -> str | None:
         """执行开关；成功返回 None，没生效返回一句实话。"""
@@ -439,11 +454,16 @@ class VoiceEngine:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("调用 %s.%s 失败：%s", domain, service, err)
             return "执行失败了。"
-        await asyncio.sleep(VERIFY_WAIT)
-        after = await self._state(entity_id)
+        started = time.monotonic()
+        expect = ("open", "closed") if domain == "cover" else ("on", "off")
+        after = await self._wait_state(entity_id, expect[0] if on else expect[1], VERIFY_WAIT)
+        _LOGGER.debug(
+            "动作确认：%s 期望 %s，实际 %s（服务返回后 %.0fms）",
+            entity_id, expect[0] if on else expect[1], after,
+            (time.monotonic() - started) * 1000,
+        )
         if after in UNAVAILABLE:
             return "%s没连上，这次没执行成功。" % name
-        expect = ("open", "closed") if domain == "cover" else ("on", "off")
         if after != (expect[0] if on else expect[1]):
             return "%s现在还不确定，状态没有变过来。" % name
         return None

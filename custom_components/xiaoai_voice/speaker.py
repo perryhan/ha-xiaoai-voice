@@ -60,9 +60,15 @@ class Speaker:
         except (asyncio.TimeoutError, Exception):  # noqa: BLE001
             return None
 
-    async def stop(self, spk: dict) -> bool:
-        """掐断当前播放。按"最可能生效"的顺序试，成功一次就停。"""
+    async def stop(self, spk: dict, *, verify: bool = True) -> bool:
+        """掐断当前播放。按"最可能生效"的顺序试，成功一次就停。
+
+        verify=False 用于指令到达后的抢跑：云端受理第一种有效手段就返回，
+        不再额外等待 0.12 秒并查询播放状态。这样回话不必为同一次打断
+        再付一轮网络往返；需要确认是否真的停住的后台看门狗仍用 verify=True。
+        """
         for method, path, message in KILL_VARIANTS:
+            started = time.monotonic()
             try:
                 data = await asyncio.wait_for(
                     self.mina.ubus(spk["uuid"], method, path, message), timeout=3.0
@@ -72,23 +78,46 @@ class Speaker:
             accepted = (data.get("data") or {}).get("code") == 0
             if not accepted:
                 continue
+            if not verify:
+                _LOGGER.debug(
+                    "掐断已受理：%s %s（%.0fms，首轮不等状态回读）",
+                    method, message, (time.monotonic() - started) * 1000,
+                )
+                return True
             # 云端说"收到"不算数，0.12 秒后看状态是否真的离开"播放中"
             await asyncio.sleep(0.12)
             status = await self.play_status(spk)
             if status is None or status.get("status") != 1:
-                _LOGGER.debug("掐断生效：%s %s", method, message)
+                _LOGGER.debug(
+                    "掐断生效：%s %s（%.0fms）",
+                    method, message, (time.monotonic() - started) * 1000,
+                )
                 return True
         _LOGGER.debug("掐断失败：%s 全部不生效", spk.get("name"))
         return False
 
-    async def say(self, spk: dict, text: str) -> bool:
-        """说话：先掐小爱，再用 MIoT Play Text 发我们的回复。"""
+    async def say(self, spk: dict, text: str, *, preempt=None) -> bool:
+        """说话：先掐小爱，再用 MIoT Play Text 发我们的回复。
+
+        preempt 是指令到达时已经启动的抢跑任务。回话直接等它完成，
+        不重复发 stop；手动试音没有 preempt 时才在这里发起一次快速抢占。
+        """
         text = (text if isinstance(text, str) else str(text or "")).strip()
         if not text:
             return False
         async with self._lock:
-            await self.stop(spk)
+            # 在等云端之前就进入自己的回复时间窗，防止后台看门狗把随后
+            # 播放的回复误判为小爱的原生回答并掐掉。
             self._speaking_until = time.monotonic() + REPLY_GUARD_SEC + 0.22 * len(text)
+            if preempt is not None:
+                try:
+                    await asyncio.shield(preempt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("首轮掐断任务异常：%s；继续尝试回话", err)
+            else:
+                await self.stop(spk, verify=False)
             ok = False
             did = spk.get("miot")
             if did:
@@ -147,9 +176,12 @@ class Speaker:
             prev = value
             await asyncio.sleep(0.2)
 
-    async def arrival(self, spk: dict) -> None:
-        """刚拿到语音记录就掐一次——小爱通常在这个时间点起播。"""
-        await self.stop(spk)
+    async def arrival(self, spk: dict) -> bool:
+        """刚拿到语音记录就抢跑一次——小爱通常在这个时间点起播。
+
+        这里只等云端受理，不阻塞回话去等额外的播放状态查询。
+        """
+        return await self.stop(spk, verify=False)
 
     async def during(self, spk: dict, gen: int) -> None:
         """执行动作期间（蓝牙设备可能要几秒）持续盯原生回答。"""
