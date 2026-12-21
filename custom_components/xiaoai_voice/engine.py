@@ -36,12 +36,16 @@ STARTUP_SKEW_MS = 2000
 MAX_SEEN = 200
 # 所有音箱合计的轮询预算（次/秒，见 const.py）。先到先排队的共享节拍器把总请求量
 # 压在预算内；单个监听源可独享全部预算，多选时按台数分摊。
-# 读取失败只让当前这台音箱独立退避（0.5→1→2→4→5 秒封顶），恢复成功后归零。
-# 共享节拍器仍限制所有音箱的请求总速率，因此一台异常不会冻结其他正常音箱。
+# 普通读取失败只让当前这台音箱独立退避（0.5→1→2→4→5 秒封顶），恢复成功后归零。
+# 429 是账号级限流：小米的 Retry-After 只给 0/1 秒，但实测封禁会持续数分钟，
+# 立即重试反而延长封禁。因此 429 使用独立的全账号惩罚退避，成功一段时间后才清零。
 BACKOFF_MIN = 0.5
 BACKOFF_MAX = 5.0
 # 仅当云端显式返回 HTTP 429/Retry-After 时才按服务端要求多等，最高 60 秒。
 RETRY_AFTER_MAX = 60.0
+RATE_LIMIT_BACKOFF_MIN = 5.0
+RATE_LIMIT_BACKOFF_MAX = 300.0
+RATE_LIMIT_HEALTHY_SECONDS = 60.0
 
 
 class VoiceEngine:
@@ -78,6 +82,9 @@ class VoiceEngine:
         # 所有监听协程共用请求节拍器；失败计数/退避则按音箱各自的 uuid 独立保存。
         self._pace_lock = asyncio.Lock()
         self._next_request_at = 0.0
+        self._rate_limit_until = 0.0
+        self._rate_limit_strikes = 0
+        self._healthy_since: float | None = None
         self._request_spacing = 0.0
         self._update_request_spacing()
         self._poll_failures: dict[str, int] = {
@@ -215,12 +222,50 @@ class VoiceEngine:
 
     async def _wait_for_request_slot(self) -> None:
         """按共享总预算取得下一次请求时间；等待发生在锁外，请求本身可并发。"""
+        while True:
+            async with self._pace_lock:
+                now = time.monotonic()
+                due = max(now, self._next_request_at, self._rate_limit_until)
+                self._next_request_at = due + self._request_spacing
+            delay = due - now
+            if delay > 0:
+                await asyncio.sleep(delay)
+            # 已经排队睡着的其它监听源也必须重新检查：睡醒前若某台收到 429，
+            # 冷却截止时间会后移，不能拿着旧预约继续发请求。
+            if time.monotonic() >= self._rate_limit_until:
+                return
+
+    async def _defer_shared(self, seconds: float) -> float:
+        """收到 429 后让所有监听源一起进入账号级惩罚退避，返回本轮停顿时长。"""
         async with self._pace_lock:
-            due = max(time.monotonic(), self._next_request_at)
-            self._next_request_at = due + self._request_spacing
-        delay = due - time.monotonic()
-        if delay > 0:
-            await asyncio.sleep(delay)
+            now = time.monotonic()
+            if now >= self._rate_limit_until:
+                # 同一波 429 只加一级；冷却结束后再次撞到才指数加倍。
+                self._rate_limit_strikes = min(self._rate_limit_strikes + 1, 8)
+                penalty = min(
+                    RATE_LIMIT_BACKOFF_MAX,
+                    RATE_LIMIT_BACKOFF_MIN * (2 ** (self._rate_limit_strikes - 1)),
+                )
+                pause = max(seconds, penalty)
+                self._healthy_since = None
+            else:
+                # 冷却中并发返回的 429 属于同一波，不重复加级，只延长到所需时间。
+                pause = max(0.0, seconds)
+            self._rate_limit_until = max(self._rate_limit_until, now + pause)
+            self._next_request_at = max(self._next_request_at, self._rate_limit_until)
+            return self._rate_limit_until - now
+
+    async def _note_poll_success(self) -> None:
+        """限流后持续健康一段时间才清除惩罚级别，避免偶尔一次成功后继续撞墙。"""
+        if self._rate_limit_strikes == 0:
+            return
+        async with self._pace_lock:
+            now = time.monotonic()
+            if self._healthy_since is None:
+                self._healthy_since = now
+            elif now - self._healthy_since >= RATE_LIMIT_HEALTHY_SECONDS:
+                self._rate_limit_strikes = 0
+                self._healthy_since = None
 
     def _failure_delay(self, failures: int, err: Exception | None) -> float:
         """指数退避封顶；若云端显式要求 Retry-After，则尊重它。"""
@@ -231,6 +276,9 @@ class VoiceEngine:
         retry_after = getattr(err, "retry_after", None)
         if isinstance(retry_after, (int, float)) and retry_after > 0:
             delay = max(delay, min(RETRY_AFTER_MAX, float(retry_after)))
+        elif getattr(err, "status", None) == 429:
+            # 没带 Retry-After 的 429 也不能按普通故障 0.5 秒重试，避免撞限流窗口。
+            delay = max(delay, 1.0)
         return delay
 
     async def _poll(self, spk: dict, slot: int = 0) -> None:
@@ -261,7 +309,23 @@ class VoiceEngine:
                 failures = self._poll_failures.get(device_uuid, 0) + 1
                 self._poll_failures[device_uuid] = failures
                 delay = self._failure_delay(failures, error)
-                if failures == 1 or failures % 10 == 0:
+                rate_limit_pause: float | None = None
+                if getattr(error, "status", None) == 429:
+                    retry_after = getattr(error, "retry_after", None)
+                    cooldown = (
+                        min(RETRY_AFTER_MAX, float(retry_after))
+                        if isinstance(retry_after, (int, float)) and retry_after > 0
+                        else 1.0
+                    )
+                    rate_limit_pause = await self._defer_shared(cooldown)
+                if rate_limit_pause is not None:
+                    _LOGGER.warning(
+                        "[%s] 触发小米限流（HTTP 429），全账号 %d 台暂停 %.0fs 后统一探测"
+                        "（第 %d 轮限流，此台连续失败 %d 次）",
+                        spk.get("name"), len(self.receivers), rate_limit_pause,
+                        self._rate_limit_strikes, failures,
+                    )
+                elif failures == 1 or failures % 10 == 0:
                     detail = str(error) if error is not None else "未读到记录"
                     _LOGGER.warning(
                         "[%s] 轮询失败（%s），%.1fs 后只重试这台（连续第 %d 次）",
@@ -271,6 +335,7 @@ class VoiceEngine:
 
             previous_failures = self._poll_failures.get(device_uuid, 0)
             self._poll_failures[device_uuid] = 0
+            await self._note_poll_success()
             if previous_failures:
                 _LOGGER.info(
                     "[%s] 轮询已恢复（此前连续失败 %d 次）",

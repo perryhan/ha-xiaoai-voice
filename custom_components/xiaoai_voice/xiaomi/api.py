@@ -509,18 +509,21 @@ class MinaClient:
         )
         if status != 200:
             if strict:
-                retry_raw = next(
-                    (
-                        value
-                        for key, value in headers.items()
-                        if key.lower() == "retry-after"
-                    ),
-                    None,
-                )
+                # 小爱的对话接口用 X-Rate-Limit-Retry-After-Seconds 下发最短等待秒数，
+                # 标准 Retry-After 也要兼容。之前只认后者，导致服务端要求等 1 秒时
+                # 我们仍在 0.5 秒后重试，反复撞 429。
+                retry_values = [
+                    seconds
+                    for key, value in headers.items()
+                    if key.lower()
+                    in ("retry-after", "x-rate-limit-retry-after-seconds")
+                    and (seconds := _retry_after_seconds(value)) is not None
+                ]
+                retry_after = max(retry_values, default=None)
                 raise ConversationError(
                     "conversation HTTP %s" % status,
                     status=status,
-                    retry_after=_retry_after_seconds(retry_raw),
+                    retry_after=retry_after,
                 )
             return []
         try:
