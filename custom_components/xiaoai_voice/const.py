@@ -189,8 +189,10 @@ def map_miot_devices(devices: list[dict], raw_devices: list[dict]) -> dict[str, 
 
 DEFAULT_INTERVAL = 0.1
 # 所有监听音箱合计的对话读取预算（次/秒）；多选时按台数分摊，不放大总请求量。
-# 实测小米对话接口在 3 台同时读时会返回 429；1.5 次/秒留出余量，避免每次重试又撞上限。
-POLL_BUDGET_PER_SECOND = 1.5
+# 实测 3 次/秒连续 6 分钟 1080 次全部成功，剩余配额稳定在 30–31；
+# 5 次/秒在生产约 84 秒就触发 429，短时间 4–6 次/秒的测试不能证明可持续。
+# 取 3 次/秒：三台时每台约 1 秒轮到一次，只监听一台时由它独享全部预算。
+POLL_BUDGET_PER_SECOND = 3.0
 MIN_INTERVAL = 0.05
 MAX_INTERVAL = 2.0
 

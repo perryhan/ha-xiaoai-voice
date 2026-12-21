@@ -38,6 +38,7 @@ __all__ = [
     "QRLogin",
     "PasswordLoginError",
     "ConversationError",
+    "ConversationRecords",
     "password_login",
     "MiniSession",
     "MinaClient",
@@ -54,6 +55,27 @@ class ConversationError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+
+
+class ConversationRecords(list):
+    """对话记录列表，附带云端本次返回的限流剩余配额（若有）。"""
+
+    def __init__(self, records=(), *, rate_remaining: int | None = None) -> None:
+        super().__init__(records)
+        self.rate_remaining = rate_remaining
+
+
+def _rate_remaining(headers: dict[str, str]) -> int | None:
+    """读取 X-Rate-Limit-Remaining；字段缺失或不是非负整数时返回 None。"""
+    for key, value in headers.items():
+        if key.lower() != "x-rate-limit-remaining":
+            continue
+        try:
+            remaining = int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        return remaining if remaining >= 0 else None
+    return None
 
 
 def _retry_after_seconds(raw: object) -> float | None:
@@ -549,7 +571,7 @@ class MinaClient:
             if strict:
                 raise ConversationError("conversation records is not a list")
             return []
-        return records
+        return ConversationRecords(records, rate_remaining=_rate_remaining(headers))
 
     async def ubus(self, device_uuid: str, method: str, path: str, message: dict):
         params = {

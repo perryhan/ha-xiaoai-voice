@@ -37,15 +37,20 @@ MAX_SEEN = 200
 # 所有音箱合计的轮询预算（次/秒，见 const.py）。先到先排队的共享节拍器把总请求量
 # 压在预算内；单个监听源可独享全部预算，多选时按台数分摊。
 # 普通读取失败只让当前这台音箱独立退避（0.5→1→2→4→5 秒封顶），恢复成功后归零。
-# 429 是账号级限流：小米的 Retry-After 只给 0/1 秒，但实测封禁会持续数分钟，
-# 立即重试反而延长封禁。因此 429 使用独立的全账号惩罚退避，成功一段时间后才清零。
+# HTTP 429 则是账号级限流：立即停掉全部监听源，安静足够久后只放行一台探测，
+# 探测成功才恢复正常节拍。这样既不会把429重试成风暴，也不会让普通故障冻结其它音箱。
 BACKOFF_MIN = 0.5
 BACKOFF_MAX = 5.0
-# 仅当云端显式返回 HTTP 429/Retry-After 时才按服务端要求多等，最高 60 秒。
+# 云端显式 Retry-After 最多只给 0/1 秒，但实测封禁会持续数分钟；不能按它马上重试。
 RETRY_AFTER_MAX = 60.0
-RATE_LIMIT_BACKOFF_MIN = 5.0
-RATE_LIMIT_BACKOFF_MAX = 300.0
+# 生产实测首次暂停 180 秒后的单探针仍收到 429；首次改为 300 秒，仍限流则 600 秒封顶。
+RATE_LIMIT_COOLDOWN_MIN = 300.0
+RATE_LIMIT_COOLDOWN_MAX = 600.0
 RATE_LIMIT_HEALTHY_SECONDS = 60.0
+# 7 次/秒时看到剩余配额快速下降；固定预算已降到 3 次/秒，这里是额外的预警保险。
+RATE_LIMIT_LOW_WATER = 10
+RATE_LIMIT_SOFT_PAUSE = 2.0
+RECOVERY_PROBE_RETRY_DELAY = 1.0
 
 
 class VoiceEngine:
@@ -82,10 +87,14 @@ class VoiceEngine:
         # 所有监听协程共用请求节拍器；失败计数/退避则按音箱各自的 uuid 独立保存。
         self._pace_lock = asyncio.Lock()
         self._next_request_at = 0.0
+        self._request_spacing = 0.0
         self._rate_limit_until = 0.0
         self._rate_limit_strikes = 0
         self._healthy_since: float | None = None
-        self._request_spacing = 0.0
+        self._recovering = False
+        self._recovery_probe_inflight = False
+        self._recovery_event = asyncio.Event()
+        self._low_water_active = False
         self._update_request_spacing()
         self._poll_failures: dict[str, int] = {
             spk["uuid"]: 0 for spk in self.receivers
@@ -220,52 +229,117 @@ class VoiceEngine:
             raise ConversationError("conversation records is not a list")
         return records
 
-    async def _wait_for_request_slot(self) -> None:
-        """按共享总预算取得下一次请求时间；等待发生在锁外，请求本身可并发。"""
+    async def _wait_for_request_slot(self) -> bool:
+        """取得一次请求许可；返回 True 表示这是429恢复后的单台探测。
+
+        普通节拍在锁内预约时间、锁外等待；429冷却期间任何请求都不能发出。
+        冷却结束后只允许一个探测在途，其余协程等探测结果，避免同时重试。
+        """
+        reserved_due: float | None = None
         while True:
+            if reserved_due is not None:
+                now = time.monotonic()
+                if now < reserved_due:
+                    await asyncio.sleep(reserved_due - now)
+                    continue
+                # 预约已到点。若等待期间出现429，丢弃这次预约，重新排队。
+                if self._recovering or now < self._rate_limit_until:
+                    reserved_due = None
+                    continue
+                return False
+            wait_for: asyncio.Event | None = None
+            sleep_for = 0.0
             async with self._pace_lock:
                 now = time.monotonic()
-                due = max(now, self._next_request_at, self._rate_limit_until)
-                self._next_request_at = due + self._request_spacing
-            delay = due - now
-            if delay > 0:
-                await asyncio.sleep(delay)
-            # 已经排队睡着的其它监听源也必须重新检查：睡醒前若某台收到 429，
-            # 冷却截止时间会后移，不能拿着旧预约继续发请求。
-            if time.monotonic() >= self._rate_limit_until:
-                return
+                if now < self._rate_limit_until:
+                    sleep_for = self._rate_limit_until - now
+                elif self._recovering:
+                    if self._recovery_probe_inflight:
+                        wait_for = self._recovery_event
+                    elif now < self._next_request_at:
+                        sleep_for = self._next_request_at - now
+                    else:
+                        self._recovery_probe_inflight = True
+                        self._recovery_event.clear()
+                        return True
+                else:
+                    due = max(now, self._next_request_at)
+                    self._next_request_at = due + self._request_spacing
+                    if due <= now:
+                        return False
+                    reserved_due = due
+            if wait_for is not None:
+                await wait_for.wait()
+            elif sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+            # 醒后重新检查：等待期间可能已有别的监听源收到429并把冷却后移。
 
-    async def _defer_shared(self, seconds: float) -> float:
-        """收到 429 后让所有监听源一起进入账号级惩罚退避，返回本轮停顿时长。"""
+    async def _enter_rate_limit(self, err: Exception | None) -> tuple[float, int]:
+        """HTTP 429 后冻结账号下全部轮询；同一波并发429只计一次冷却级别。"""
         async with self._pace_lock:
             now = time.monotonic()
             if now >= self._rate_limit_until:
-                # 同一波 429 只加一级；冷却结束后再次撞到才指数加倍。
-                self._rate_limit_strikes = min(self._rate_limit_strikes + 1, 8)
-                penalty = min(
-                    RATE_LIMIT_BACKOFF_MAX,
-                    RATE_LIMIT_BACKOFF_MIN * (2 ** (self._rate_limit_strikes - 1)),
-                )
-                pause = max(seconds, penalty)
-                self._healthy_since = None
-            else:
-                # 冷却中并发返回的 429 属于同一波，不重复加级，只延长到所需时间。
-                pause = max(0.0, seconds)
-            self._rate_limit_until = max(self._rate_limit_until, now + pause)
+                self._rate_limit_strikes = min(self._rate_limit_strikes + 1, 3)
+            cooldown = min(
+                RATE_LIMIT_COOLDOWN_MAX,
+                RATE_LIMIT_COOLDOWN_MIN * (2 ** (self._rate_limit_strikes - 1)),
+            )
+            retry_after = getattr(err, "retry_after", None)
+            if isinstance(retry_after, (int, float)) and retry_after > 0:
+                cooldown = max(cooldown, min(RETRY_AFTER_MAX, float(retry_after)))
+            self._rate_limit_until = max(self._rate_limit_until, now + cooldown)
             self._next_request_at = max(self._next_request_at, self._rate_limit_until)
-            return self._rate_limit_until - now
+            self._recovering = True
+            self._recovery_probe_inflight = False
+            self._recovery_event.clear()
+            self._healthy_since = None
+            self._low_water_active = False
+            return self._rate_limit_until - now, self._rate_limit_strikes
 
-    async def _note_poll_success(self) -> None:
-        """限流后持续健康一段时间才清除惩罚级别，避免偶尔一次成功后继续撞墙。"""
-        if self._rate_limit_strikes == 0:
-            return
+    async def _release_recovery_probe(self) -> None:
+        """探测遇到非429错误时释放名额，让下一台稍后继续单台探测。"""
+        async with self._pace_lock:
+            if self._recovering and self._recovery_probe_inflight:
+                self._recovery_probe_inflight = False
+                self._recovery_event.set()
+                self._next_request_at = max(
+                    self._next_request_at,
+                    time.monotonic() + RECOVERY_PROBE_RETRY_DELAY,
+                )
+
+    async def _note_poll_success(self, was_probe: bool, remaining: int | None) -> None:
+        """记录成功；探测成功解除429状态，持续健康后才清零冷却级别。"""
         async with self._pace_lock:
             now = time.monotonic()
-            if self._healthy_since is None:
+            if was_probe and self._recovering:
+                self._recovering = False
+                self._recovery_probe_inflight = False
                 self._healthy_since = now
-            elif now - self._healthy_since >= RATE_LIMIT_HEALTHY_SECONDS:
-                self._rate_limit_strikes = 0
-                self._healthy_since = None
+                self._next_request_at = max(
+                    self._next_request_at, now + self._request_spacing
+                )
+                self._recovery_event.set()
+            elif self._rate_limit_strikes:
+                if self._healthy_since is None:
+                    self._healthy_since = now
+                elif now - self._healthy_since >= RATE_LIMIT_HEALTHY_SECONDS:
+                    self._rate_limit_strikes = 0
+                    self._healthy_since = None
+            if remaining is None:
+                return
+            if remaining <= RATE_LIMIT_LOW_WATER:
+                self._next_request_at = max(
+                    self._next_request_at, now + RATE_LIMIT_SOFT_PAUSE
+                )
+                if not self._low_water_active:
+                    self._low_water_active = True
+                    _LOGGER.warning(
+                        "小米剩余配额偏低（%d），主动让出 %.0fs；当前预算 %.1f 次/秒",
+                        remaining, RATE_LIMIT_SOFT_PAUSE, POLL_BUDGET_PER_SECOND,
+                    )
+            elif self._low_water_active:
+                self._low_water_active = False
+                _LOGGER.info("小米剩余配额已恢复（%d）", remaining)
 
     def _failure_delay(self, failures: int, err: Exception | None) -> float:
         """指数退避封顶；若云端显式要求 Retry-After，则尊重它。"""
@@ -277,7 +351,7 @@ class VoiceEngine:
         if isinstance(retry_after, (int, float)) and retry_after > 0:
             delay = max(delay, min(RETRY_AFTER_MAX, float(retry_after)))
         elif getattr(err, "status", None) == 429:
-            # 没带 Retry-After 的 429 也不能按普通故障 0.5 秒重试，避免撞限流窗口。
+            # 单台短暂退避，不冻结其它音箱；保留正常轮询的响应速度。
             delay = max(delay, 1.0)
         return delay
 
@@ -291,7 +365,7 @@ class VoiceEngine:
                 await asyncio.sleep(delay)
             if self._stopping:
                 return
-            await self._wait_for_request_slot()
+            was_probe = await self._wait_for_request_slot()
             if self._stopping:
                 return
 
@@ -300,6 +374,9 @@ class VoiceEngine:
             try:
                 records = await self._fetch_records(hardware, device_uuid)
             except asyncio.CancelledError:
+                if was_probe and self._recovering and self._recovery_probe_inflight:
+                    self._recovery_probe_inflight = False
+                    self._recovery_event.set()
                 raise
             except Exception as err:  # noqa: BLE001
                 error = err
@@ -308,24 +385,19 @@ class VoiceEngine:
             if error is not None or records is None:
                 failures = self._poll_failures.get(device_uuid, 0) + 1
                 self._poll_failures[device_uuid] = failures
-                delay = self._failure_delay(failures, error)
-                rate_limit_pause: float | None = None
                 if getattr(error, "status", None) == 429:
-                    retry_after = getattr(error, "retry_after", None)
-                    cooldown = (
-                        min(RETRY_AFTER_MAX, float(retry_after))
-                        if isinstance(retry_after, (int, float)) and retry_after > 0
-                        else 1.0
-                    )
-                    rate_limit_pause = await self._defer_shared(cooldown)
-                if rate_limit_pause is not None:
+                    delay = 0.0
+                    pause, strikes = await self._enter_rate_limit(error)
                     _LOGGER.warning(
-                        "[%s] 触发小米限流（HTTP 429），全账号 %d 台暂停 %.0fs 后统一探测"
-                        "（第 %d 轮限流，此台连续失败 %d 次）",
-                        spk.get("name"), len(self.receivers), rate_limit_pause,
-                        self._rate_limit_strikes, failures,
+                        "[%s] 触发小米限流（HTTP 429），全账号 %d 台暂停轮询 %.0fs"
+                        "（第 %d 次冷却）；安静结束后先只探测一台",
+                        spk.get("name"), len(self.receivers), pause, strikes,
                     )
-                elif failures == 1 or failures % 10 == 0:
+                    continue
+                delay = self._failure_delay(failures, error)
+                if was_probe:
+                    await self._release_recovery_probe()
+                if failures == 1 or failures % 10 == 0:
                     detail = str(error) if error is not None else "未读到记录"
                     _LOGGER.warning(
                         "[%s] 轮询失败（%s），%.1fs 后只重试这台（连续第 %d 次）",
@@ -335,7 +407,9 @@ class VoiceEngine:
 
             previous_failures = self._poll_failures.get(device_uuid, 0)
             self._poll_failures[device_uuid] = 0
-            await self._note_poll_success()
+            await self._note_poll_success(
+                was_probe, getattr(records, "rate_remaining", None)
+            )
             if previous_failures:
                 _LOGGER.info(
                     "[%s] 轮询已恢复（此前连续失败 %d 次）",
