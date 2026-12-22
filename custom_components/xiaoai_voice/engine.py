@@ -474,19 +474,26 @@ class VoiceEngine:
     # ---------------------------------------------------------------- 执行
     @staticmethod
     def _answer_text(rec: dict) -> str:
-        """小爱的原生回答：可能是纯字符串，也可能是 {"tts": ...} 之类的结构。"""
+        """取小爱原生的可朗读文本。
+
+        云端当前返回 ``{"type": "TTS", "tts": {"text": ...}}`` 或
+        ``{"type": "LLM", "llm": {"text": ...}}``；也兼容旧测试里的纯字符串、
+        直接文本字段。HA 没识别时要把原生答案补播出来，不能只取顶层字符串。
+        """
         answers = rec.get("answers") or []
-        if not answers:
-            return ""
-        first = answers[0]
-        if isinstance(first, dict):
-            for key in ("tts", "text", "answer", "content"):
-                value = first.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-            return ""
-        text = str(first).strip()
-        return text if 0 < len(text) <= 80 else ""
+        for item in answers:
+            if isinstance(item, dict):
+                for key in ("tts", "llm", "text", "answer", "content"):
+                    value = item.get(key)
+                    if isinstance(value, dict):
+                        value = value.get("text")
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()[:300]
+            elif isinstance(item, str):
+                text = item.strip()
+                if 0 < len(text) <= 80:
+                    return text
+        return ""
 
     def _reply_speaker(self, spk: dict) -> dict:
         # 配置里存的是 MiNA 的 uuid；同时兼容老条目可能存过的数字 miot did。
