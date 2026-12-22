@@ -1,4 +1,4 @@
-﻿# Xiaoai Voice Bridge (小爱语音桥)
+# Xiaoai Voice Bridge (小爱语音桥)
 
 Turn what you say to your Xiaomi Xiaoai smart speaker into real Home Assistant actions — and have the speaker read HA's reply back to you.
 
@@ -7,7 +7,8 @@ Say **"Xiaoai, turn on the living room light"** to the speaker in your living ro
 - **Sign in by QR or Xiaomi account and password.** No token pasting, no YAML. A confirmed QR scan finishes automatically.
 - **A pure integration that runs inside Home Assistant.** No add-on, no external bridge process or script — as long as HA can reach Xiaomi cloud.
 - Works with **all lights, switches, covers, fans and climate entities** in HA, matched by their names or aliases.
-- Anything it cannot map to a device (e.g. "what time is it?") is delegated to Home Assistant's Assist.
+- Tells the time and answers read-only battery questions from HA battery sensors, e.g. "how much battery does the bathroom light have?".
+- Other commands it cannot map (e.g. "how's the weather?") are delegated to Home Assistant's Assist.
 
 > Unofficial: this integration talks to Xiaomi cloud endpoints that are not publicly documented. It is a personal hobby project, not affiliated with Xiaomi or Home Assistant. The endpoints may change or break at any time.
 
@@ -40,7 +41,7 @@ If you already have a Xiaomi account configured, opening **Add integration** aga
 1. Name your devices (or give them aliases) in Home Assistant, e.g. a light called "Living room light".
 2. Say to Xiaoai: **"Xiaoai, turn on the living room light"** / **"turn off the humidifier"**.
 3. A vague command such as "turn on the light" without naming a device gets a follow-up question.
-4. Simple questions like "what time is it?" are answered; other questions are handed to HA Assist.
+4. Simple questions like "what time is it?" are answered, as are read-only battery-sensor questions such as "how much battery does the bathroom light have?" or "PMX110 battery level" (state only; no device is changed). Other questions are handed to HA Assist.
 
 Choose one of three modes in **Settings → Devices & services → Xiaoai Voice → Configure** (the default is Selective takeover):
 
@@ -102,7 +103,9 @@ It tries to stop the native answer through a Xiaomi cloud call and then asks the
 Every phrase is matched against the names and aliases in the Home Assistant entity registry (only light, switch, cover, fan and climate domains are handled). Rename an entity or add an alias in HA and the integration picks it up — nothing is hard-coded.
 
 **How often does it poll?**
-Starting with 0.13.7, all listening speakers share a budget of at most about **3 lightweight conversation-history requests per second** (at most one every 0.333 seconds). Only speakers whose **收音 · speaker name** switch is on are polled, in fair rotation: **a single speaker gets the whole budget** (one poll every 0.333 seconds); with three speakers, each one gets a turn about once per second, and total requests do not grow with the speaker count. This rate was measured against the real service: 3 requests/second for 6 minutes completed 1080/1080 requests with 30–31 remaining, while 5 requests/second hit HTTP 429 in production after about 84 seconds and 7 requests/second exhausted the allowance in about 13 seconds. HTTP 429 is treated as an **account-wide limit**: the first hit pauses every listener for 300 seconds; if a single probe after that cooldown is still rate-limited, the next pause is 600 seconds (the cap). After a cooldown only one probe request is sent while the other listeners wait for its result, and concurrent 429 responses from the same wave do not advance the penalty again. After being rate-limited, the penalty level clears only after 60 seconds of consecutive healthy polling. Successful responses also expose the remaining allowance; when it falls to 10 or fewer, polling yields for 2 seconds and resumes when the allowance recovers. Ordinary timeouts or parse failures still make **only that speaker back off independently** (0.5, 1, 2, 4, up to 5 seconds), while healthy speakers keep polling. These are unofficial endpoints; use them at your own discretion.
+Starting with 0.13.9, all listening speakers share a normal budget of at most about **3 lightweight conversation-history requests per second** (at most one every 0.333 seconds). Only speakers whose **收音 · speaker name** switch is on are polled, in fair rotation: **a single speaker gets the whole budget** (one poll every 0.333 seconds); with three speakers, each one gets a turn about once per second, and total requests do not grow with the speaker count. With nobody using Xiaoai at night, 3 requests/second for 6 minutes completed 1080/1080 requests with 30–31 remaining. During the day, however, real voice commands also consume the same account's allowance, so a fixed full-speed poll can drain it. Each successful response reports the remaining allowance for that speaker: **at 27 or below polling first slows to a combined 1 request/second; lower values step down further to 0.5 requests/second at 17 or below and 0.25 requests/second (one request every 4 seconds) at 8 or below**. The pressure gear only steps down, never up, so one speaker reading higher cannot speed everyone up while the allowance is still recovering. It returns to 3 requests/second only after every listening speaker has reported 30 or above continuously for 30 seconds; any speaker dipping, or a missing quota header, restarts the timer.
+
+HTTP 429 is treated as an **account-wide limit**: the first hit pauses every listener for 300 seconds; if a single probe after that cooldown is still rate-limited, the next pause is 600 seconds (the cap). After a cooldown only one probe request is sent while the other listeners wait for its result, and concurrent 429 responses from the same wave do not advance the penalty again. A successful probe first crawls at the lowest 0.25 requests/second; polling returns to 3 requests/second only after every listening speaker reports at least 30 remaining continuously for 30 seconds. The penalty level also clears only after 60 seconds of consecutive healthy polling. When remaining falls to 10 or fewer, polling yields for another 2 seconds; if the quota header is missing it stays in the current pressure gear and restarts the recovery timer. Ordinary timeouts or parse failures still make **only that speaker back off independently** (0.5, 1, 2, 4, up to 5 seconds), while healthy speakers keep polling. These are unofficial endpoints; use them at your own discretion.
 
 **Will my tokens appear in the logs?**
 No. Tokens are never logged, and the repository contains no account, key or device IDs.

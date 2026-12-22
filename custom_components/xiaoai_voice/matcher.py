@@ -23,6 +23,14 @@ QUERY_WORDS = [
     "几点", "时间", "几号", "星期",
 ]
 
+# 这些是 HA 里电池传感器的自然问法；只有真的匹配到传感器才会接管。
+BATTERY_QUERY_WORDS = [
+    "电量", "电池", "多少电", "有电", "剩余电",
+]
+BATTERY_SUFFIXES = (
+    "剩余电量", "电池电量", "电量百分比", "电量", "电池",
+)
+
 LEADING = re.compile(r"^(小爱同学|小爱|请|帮我|麻烦你|麻烦)+")
 
 
@@ -107,6 +115,114 @@ class Matcher:
                 out.append(label)
         return out
 
+    def battery_sensors(self) -> list[dict]:
+        """HA 中可查询的电池/电量传感器，以及用户可能叫出的设备名。
+
+        「厕所灯 电量」这类实体既可能被叫全名，也可能只叫前面的设备名；
+        两种都收作别名。其它没有电池语义的传感器不参与。
+        """
+        reg = er.async_get(self.hass)
+        items: list[dict] = []
+        for state in self.hass.states.async_all():
+            if not state.entity_id.startswith("sensor."):
+                continue
+            attrs = state.attributes or {}
+            raw_name = attrs.get("friendly_name")
+            raw = raw_name.strip() if isinstance(raw_name, str) else ""
+            name = clean_name(raw) if raw else ""
+            if not name:
+                continue
+            is_battery = (
+                attrs.get("device_class") == "battery"
+                or "电量" in name
+                or "电池" in name
+            )
+            if not is_battery:
+                continue
+            def strip_battery_suffix(value: str) -> str:
+                for suffix in BATTERY_SUFFIXES:
+                    if value.endswith(suffix) and len(value) > len(suffix):
+                        return value[:-len(suffix)].strip(" -_·:：")
+                return value
+
+            clean_label = strip_battery_suffix(name)
+            raw_label = strip_battery_suffix(raw)
+            # 「X2D_… 客厅灯 电量」裁掉设备前缀后叫「客厅灯」；但
+            # 「DC:04:… 电池电量」裁掉后只剩泛词，此时保留原始设备标识。
+            label = clean_label if clean_label not in BATTERY_SUFFIXES else raw_label
+            aliases = [name]
+            for alias in (raw, clean_label, raw_label):
+                if len(alias) >= 2 and alias not in aliases:
+                    aliases.append(alias)
+            entry = reg.async_get(state.entity_id)
+            if entry is not None:
+                for alias in entry.aliases or ():
+                    if not isinstance(alias, str):
+                        continue
+                    alias = alias.strip()
+                    if alias and alias not in aliases:
+                        aliases.append(alias)
+            items.append(
+                {
+                    "entity": state.entity_id,
+                    "name": name,
+                    "label": label or name,
+                    "aliases": [a for a in aliases if len(a) >= 2],
+                    "state": state.state,
+                    "unit": str(attrs.get("unit_of_measurement") or ""),
+                }
+            )
+        return items
+
+    def find_battery_sensor(self, text: str) -> tuple[dict | None, str]:
+        """按别名找电量传感器；多个命中取最长（最具体）的别名。"""
+        best, best_len, best_alias = None, 0, ""
+        for item in self.battery_sensors():
+            for alias in item["aliases"]:
+                if alias in text and len(alias) > best_len:
+                    best, best_len, best_alias = item, len(alias), alias
+        return best, best_alias
+
+    def battery_report(self, text: str) -> tuple[str, object]:
+        """回答电量查询；只读 HA 状态，不调用任何服务。"""
+        sensors = self.battery_sensors()
+        item, _hit = self.find_battery_sensor(text)
+        if item is None:
+            # 只说了「灯的电量」：家里只有一种带电池的灯时直接答它，多个再追问。
+            lamps = [s for s in sensors if "灯" in s["label"]]
+            if "灯" in text:
+                if len(lamps) == 1:
+                    item = lamps[0]
+                elif lamps:
+                    names = "、".join(s["label"] for s in lamps[:5])
+                    return ("say", "你是要查哪个灯的电量？我能查%s。" % names)
+                else:
+                    return ("say", "我在 Home Assistant 里没有找到带电量传感器的灯。")
+            else:
+                names = "、".join(s["label"] for s in sensors[:5])
+                if len(sensors) == 1:
+                    item = sensors[0]
+                elif sensors:
+                    return ("say", "你是要查哪个设备的电量？我能查%s。" % names)
+                else:
+                    return ("say", "我在 Home Assistant 里没有找到电量传感器。")
+
+        label = item["label"]
+        state = str(item.get("state") or "").strip()
+        if state in ("", "unknown", "unavailable", "none"):
+            return ("say", "现在读不到%s的电量。" % label)
+        value = state
+        try:
+            number = float(state)
+        except ValueError:
+            return ("say", "%s的电量显示为%s。" % (label, state))
+        else:
+            value = "%d" % int(number) if number.is_integer() else "%g" % round(number, 2)
+        unit = item.get("unit") or ""
+        if unit == "%":
+            return ("say", "%s的电量是%s%%。" % (label, value))
+        return ("say", "%s的电量是%s%s。" % (label, value, (" " + unit) if unit else ""))
+
     # ---------------------------------------------------------------- 状态
     def _state(self, entity_id: str):
         state = self.hass.states.get(entity_id)
@@ -127,7 +243,7 @@ class Matcher:
         判错最坏只是白问一次（零副作用），不会造成"掐断后沉默"；
         但也不能太宽——"开空调"这种 HA 里没有的设备不该被我们接管。
         """
-        if has(text, QUERY_WORDS):
+        if has(text, QUERY_WORDS) or has(text, BATTERY_QUERY_WORDS):
             return True
         wants = has(text, ON_WORDS) or has(text, OFF_WORDS)
         if not wants:
@@ -161,5 +277,8 @@ class Matcher:
 
         if has(q, ["几点", "时间"]):
             return ("say", self.now_report())
+
+        if has(q, BATTERY_QUERY_WORDS):
+            return self.battery_report(q)
 
         return ("none", None)

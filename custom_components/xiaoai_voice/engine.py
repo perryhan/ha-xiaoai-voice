@@ -47,7 +47,19 @@ RETRY_AFTER_MAX = 60.0
 RATE_LIMIT_COOLDOWN_MIN = 300.0
 RATE_LIMIT_COOLDOWN_MAX = 600.0
 RATE_LIMIT_HEALTHY_SECONDS = 60.0
-# 7 次/秒时看到剩余配额快速下降；固定预算已降到 3 次/秒，这里是额外的预警保险。
+# 夜间无人使用时 3 次/秒可让剩余配额稳定在 30–31；但白天主人自己喊小爱也会消耗
+# 同一账号的配额。等降到 10 再让已经太晚，因此在剩余配额开始下降时就主动降速，
+# 把轮询从 3 次/秒收至 1 次/秒，让桶里的余量留给真实语音；连续半分钟回到高水位再提速。
+# 生产 0.13.8 实测：429 刚恢复时 2 次/秒仍会把剩余配额抽干，随后又被封 300 秒。
+# 因此剩余越少档位越低；429 后先以 0.25 次/秒（每 4 秒一次）爬行，只降不升，
+# 直到所有监听音箱都回报剩余 ≥30 并连续保持半分钟，才直接恢复正常节拍。
+POLL_PRESSURE_BUDGET_PER_SECOND = 2.0
+RATE_LIMIT_PRESSURE_TIERS = ((8, 0.25), (17, 0.5), (27, 1.0))
+RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND = 0.25
+RATE_LIMIT_PRESSURE_WATER = 27
+RATE_LIMIT_PRESSURE_RECOVER_WATER = 30
+RATE_LIMIT_PRESSURE_RECOVER_SECONDS = 30.0
+# 剩余配额极低时的最后保险：额外缓让 2 秒，避免直接撞 429。
 RATE_LIMIT_LOW_WATER = 10
 RATE_LIMIT_SOFT_PAUSE = 2.0
 RECOVERY_PROBE_RETRY_DELAY = 1.0
@@ -95,6 +107,12 @@ class VoiceEngine:
         self._recovery_probe_inflight = False
         self._recovery_event = asyncio.Event()
         self._low_water_active = False
+        self._pressure_mode = False
+        self._pressure_healthy_since: float | None = None
+        self._pressure_budget = RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND
+        self._speaker_remaining: dict[str, int | None] = {
+            str(spk["uuid"]): None for spk in self.receivers
+        }
         self._update_request_spacing()
         self._poll_failures: dict[str, int] = {
             spk["uuid"]: 0 for spk in self.receivers
@@ -105,10 +123,26 @@ class VoiceEngine:
         self.listeners: list = []
 
     # ---------------------------------------------------------------- 生命周期
+    def _pressure_budget_for(self, remaining: int) -> float:
+        for threshold, budget in RATE_LIMIT_PRESSURE_TIERS:
+            if remaining <= threshold:
+                return min(budget, POLL_PRESSURE_BUDGET_PER_SECOND)
+        return POLL_PRESSURE_BUDGET_PER_SECOND
+
+    def _effective_budget(self) -> float:
+        if self._pressure_mode:
+            return min(
+                self._pressure_budget,
+                POLL_PRESSURE_BUDGET_PER_SECOND,
+                POLL_BUDGET_PER_SECOND,
+            )
+        return POLL_BUDGET_PER_SECOND
+
     def _update_request_spacing(self) -> None:
         count = max(1, len(self.receivers))
+        budget = self._effective_budget()
         self._request_spacing = max(
-            self.interval / count, 1.0 / POLL_BUDGET_PER_SECOND
+            self.interval / count, 1.0 / budget
         )
 
     def _start_poll_task(self, spk: dict) -> None:
@@ -294,6 +328,17 @@ class VoiceEngine:
             self._recovery_event.clear()
             self._healthy_since = None
             self._low_water_active = False
+            # 429 说明桶已空。恢复探测成功后也先以最低档爬行，确认全部回满再提速。
+            self._pressure_mode = True
+            self._pressure_budget = min(
+                RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND,
+                POLL_PRESSURE_BUDGET_PER_SECOND,
+            )
+            self._pressure_healthy_since = None
+            self._speaker_remaining = {
+                str(spk["uuid"]): None for spk in self.receivers
+            }
+            self._update_request_spacing()
             return self._rate_limit_until - now, self._rate_limit_strikes
 
     async def _release_recovery_probe(self) -> None:
@@ -307,10 +352,17 @@ class VoiceEngine:
                     time.monotonic() + RECOVERY_PROBE_RETRY_DELAY,
                 )
 
-    async def _note_poll_success(self, was_probe: bool, remaining: int | None) -> None:
-        """记录成功；探测成功解除429状态，持续健康后才清零冷却级别。"""
+    async def _note_poll_success(
+        self, was_probe: bool, remaining: int | None,
+        speaker_key: str | None = None,
+    ) -> None:
+        """记录成功和该台剩余配额；压力档只降不升，全部回满并稳定才恢复。"""
         async with self._pace_lock:
             now = time.monotonic()
+            if speaker_key is None and len(self._speaker_remaining) == 1:
+                speaker_key = next(iter(self._speaker_remaining))
+            if speaker_key in self._speaker_remaining:
+                self._speaker_remaining[speaker_key] = remaining
             if was_probe and self._recovering:
                 self._recovering = False
                 self._recovery_probe_inflight = False
@@ -326,7 +378,65 @@ class VoiceEngine:
                     self._rate_limit_strikes = 0
                     self._healthy_since = None
             if remaining is None:
+                if self._pressure_mode:
+                    self._pressure_healthy_since = None
                 return
+            if not self._pressure_mode:
+                if remaining > RATE_LIMIT_PRESSURE_WATER:
+                    return
+                self._pressure_mode = True
+                self._pressure_healthy_since = None
+                self._pressure_budget = self._pressure_budget_for(remaining)
+                self._update_request_spacing()
+                self._next_request_at = max(
+                    self._next_request_at, now + self._request_spacing
+                )
+                _LOGGER.warning(
+                    "小米剩余配额降到%d，轮询主动降到合计%.2f次/秒；"
+                    "保留余量给真实语音",
+                    remaining, self._effective_budget(),
+                )
+            else:
+                if remaining <= RATE_LIMIT_PRESSURE_WATER:
+                    wanted = self._pressure_budget_for(remaining)
+                    if wanted < self._pressure_budget - 1e-9:
+                        self._pressure_budget = wanted
+                        self._update_request_spacing()
+                        _LOGGER.warning(
+                            "小米剩余配额仍偏低（%d），轮询进一步降到合计"
+                            "%.2f次/秒；保留余量给真实语音",
+                            remaining, self._effective_budget(),
+                        )
+                    self._pressure_healthy_since = None
+                    self._next_request_at = max(
+                        self._next_request_at, now + self._request_spacing
+                    )
+                else:
+                    all_high = bool(self._speaker_remaining) and all(
+                        value is not None
+                        and value >= RATE_LIMIT_PRESSURE_RECOVER_WATER
+                        for value in self._speaker_remaining.values()
+                    )
+                    if all_high:
+                        if self._pressure_healthy_since is None:
+                            self._pressure_healthy_since = now
+                        elif (
+                            now - self._pressure_healthy_since
+                            >= RATE_LIMIT_PRESSURE_RECOVER_SECONDS
+                        ):
+                            self._pressure_mode = False
+                            self._pressure_healthy_since = None
+                            self._pressure_budget = POLL_PRESSURE_BUDGET_PER_SECOND
+                            self._update_request_spacing()
+                            self._next_request_at = min(
+                                self._next_request_at, now + self._request_spacing
+                            )
+                            _LOGGER.info(
+                                "小米剩余配额已稳定（%d），轮询恢复至 %.1f 次/秒",
+                                remaining, POLL_BUDGET_PER_SECOND,
+                            )
+                    else:
+                        self._pressure_healthy_since = None
             if remaining <= RATE_LIMIT_LOW_WATER:
                 self._next_request_at = max(
                     self._next_request_at, now + RATE_LIMIT_SOFT_PAUSE
@@ -335,11 +445,16 @@ class VoiceEngine:
                     self._low_water_active = True
                     _LOGGER.warning(
                         "小米剩余配额偏低（%d），主动让出 %.0fs；当前预算 %.1f 次/秒",
-                        remaining, RATE_LIMIT_SOFT_PAUSE, POLL_BUDGET_PER_SECOND,
+                        remaining, RATE_LIMIT_SOFT_PAUSE, self._effective_budget(),
                     )
             elif self._low_water_active:
                 self._low_water_active = False
                 _LOGGER.info("小米剩余配额已恢复（%d）", remaining)
+            if self._pressure_mode:
+                _LOGGER.debug(
+                    "配额读数 [%s] 剩余=%s；压力档合计 %.2f 次/秒",
+                    speaker_key, remaining, self._effective_budget(),
+                )
 
     def _failure_delay(self, failures: int, err: Exception | None) -> float:
         """指数退避封顶；若云端显式要求 Retry-After，则尊重它。"""
@@ -408,7 +523,7 @@ class VoiceEngine:
             previous_failures = self._poll_failures.get(device_uuid, 0)
             self._poll_failures[device_uuid] = 0
             await self._note_poll_success(
-                was_probe, getattr(records, "rate_remaining", None)
+                was_probe, getattr(records, "rate_remaining", None), device_uuid
             )
             if previous_failures:
                 _LOGGER.info(
