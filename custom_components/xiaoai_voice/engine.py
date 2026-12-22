@@ -31,6 +31,12 @@ _LOGGER = logging.getLogger(__name__)
 # 启动时先读一次历史建立基线；时间戳早于启动时刻太多的迟到记录也不再执行。
 # 宁可漏掉重启瞬间的一条指令，也绝不把已经执行过的旧指令再执行一遍。
 STARTUP_SKEW_MS = 2000
+# 正常轮询下，从云端记录时间到 HA 读到只需约 0.2–0.5 秒。超过这个年龄的
+# “新记录”不再当作实时指令执行；尤其要防止 429 冷却结束后补做几分钟前的旧语音。
+MAX_COMMAND_AGE_MS = 15000
+# 单台音箱两次成功轮询间隔超过这个值，说明经历过长时间冷却或断档。
+# 恢复后的首批记录只补记入已见集合，整批不执行（缺时间戳的旧记录也覆盖到）。
+MAX_POLL_GAP_SECONDS = 30.0
 MAX_SEEN = 200
 # 所有音箱合计的轮询上限（次/秒，见 const.py）。共享节拍器只限制总请求量；
 # 配额读数、降速与429冷却全部按音箱 uuid 独立保存。生产实测：同一账号三台音箱
@@ -226,14 +232,16 @@ class VoiceEngine:
             self.seen[device_uuid] = set(list(seen)[-100:])
 
     def _is_stale(self, rec: dict) -> bool:
-        """记录时间明显早于本引擎启动时刻：属于历史或启动前遗留，不执行。"""
+        """记录是否已过期：启动前的历史或距离现在太久的迟到语音都不执行。"""
         try:
             stamp = float(rec.get("time") or 0)
         except (TypeError, ValueError):
             return False
         if stamp <= 0:
             return False
-        return stamp < self.started_ms - STARTUP_SKEW_MS
+        if stamp < self.started_ms - STARTUP_SKEW_MS:
+            return True
+        return stamp < time.time() * 1000.0 - MAX_COMMAND_AGE_MS
 
     async def _fetch_records(self, hardware: str, device_uuid: str):
         """返回记录列表；失败抛异常，由调用者按音箱独立退避。"""
@@ -331,6 +339,7 @@ class VoiceEngine:
         hardware = spk.get("hw") or ""
         device_uuid = spk["uuid"]
         primed = False
+        last_success_at: float | None = None
         delay = 0.0
         while not self._stopping:
             if delay > 0:
@@ -376,6 +385,12 @@ class VoiceEngine:
 
             previous_failures = self._poll_failures.get(device_uuid, 0)
             self._poll_failures[device_uuid] = 0
+            success_at = time.monotonic()
+            long_gap = (
+                primed
+                and last_success_at is not None
+                and success_at - last_success_at > MAX_POLL_GAP_SECONDS
+            )
             delay = await self._note_poll_success(
                 getattr(records, "rate_remaining", None), device_uuid
             )
@@ -395,6 +410,15 @@ class VoiceEngine:
                     "[%s] 启动基线已建立：跳过已有历史 %d 条，只处理之后的新指令",
                     spk.get("name"), len(records),
                 )
+            elif long_gap:
+                # 冷却/断档期间主人已经说完的语音不能在恢复后补执行；整批只记已见。
+                for rec in records:
+                    if isinstance(rec, dict):
+                        self._remember(device_uuid, self._record_id(rec))
+                _LOGGER.warning(
+                    "[%s] 轮询中断 %.0fs 后恢复，跳过断档期间 %d 条记录并重建基线",
+                    spk.get("name"), success_at - last_success_at, len(records),
+                )
             else:
                 for rec in records:
                     if not isinstance(rec, dict):
@@ -405,11 +429,12 @@ class VoiceEngine:
                     self._remember(device_uuid, rid)
                     if self._is_stale(rec):
                         _LOGGER.info(
-                            "[%s] 忽略启动前遗留记录：%s",
+                            "[%s] 忽略过期记录（可能是冷却期间的旧语音）：%s",
                             spk.get("name"), str(rec.get("query") or "")[:80],
                         )
                         continue
                     self._schedule(self._handle(spk, rec))
+            last_success_at = success_at
 
     # ---------------------------------------------------------------- 处理
     async def _handle(self, spk: dict, rec: dict) -> None:
@@ -425,17 +450,31 @@ class VoiceEngine:
 
         mode = normalize_mode(self.mode)
         silent = mode == MODE_SILENT
-        takeover = mode in (MODE_ALL, MODE_SILENT) or (
-            mode == MODE_SELECT and self.matcher.prefilter(text)
-        )
-        if not takeover:
-            _LOGGER.debug("[%s] 不接管（粗筛未命中）：%s", mode, text)
+
+        if mode == MODE_SELECT:
+            # 选择性接管：先确认这句话点名了 HA 里真实存在的实体，再问 HA。
+            # 在拿到有效回答之前完全不碰音箱；HA 没理解时，原生回答自然继续。
+            if not self.matcher.prefilter(text):
+                _LOGGER.debug("[%s] 不接管（未点名 HA 实体）：%s", mode, text)
+                return
+            speech, response_type = await self._ask_home_assistant(text)
+            if not speech:
+                _LOGGER.debug(
+                    "[%s] HA 未给出有效回复，不打断小爱原生回答：%s", mode, text
+                )
+                return
+            # HA 已给出可朗读的回复。此时才开始接管：串行停播后再播 HA 的回复。
+            gen = self.speaker.new_generation()
+            target = self._reply_speaker(spk)
+            await self._say(target, speech)
+            if response_type == "action_done":
+                self.counters["acted"] += 1
+            self._schedule(self.speaker.after(target, gen))
             return
 
+        # 全部接管 / 静默接管是主人明确选择的模式：收到就抢占，不等 HA。
         gen = self.speaker.new_generation()
         target = self._reply_speaker(spk)
-        # 收到就掐：小爱通常在 1 秒内起播。保留这个抢跑任务，回话时直接复用，
-        # 不再在动作执行完后再发一遍 stop。
         preempt = self._schedule(self.speaker.arrival(target))
 
         # 所有候选话统一交给 HA 对话层；桥内不再解析动作、报时或查电量。
@@ -459,42 +498,8 @@ class VoiceEngine:
             # 全接管：不管小爱原来怎么答，都由我们收口，绝不沉默
             await self._say(target, "这个指令我还不认识。", preempt=preempt)
             self._schedule(self.speaker.after(target, gen))
-            return
-
-        # 选择接管：我们掐了却没有下文 → 用小爱自己的原答案补上，避免"哑巴执行"
-        answer = self._answer_text(rec)
-        if answer:
-            await self._say(target, answer, preempt=preempt)
-        else:
-            _LOGGER.warning(
-                "掐断了小爱但没有可回的话（HA 没给意图结果，记录里也没有原生答案）：%s",
-                text,
-            )
 
     # ---------------------------------------------------------------- 执行
-    @staticmethod
-    def _answer_text(rec: dict) -> str:
-        """取小爱原生的可朗读文本。
-
-        云端当前返回 ``{"type": "TTS", "tts": {"text": ...}}`` 或
-        ``{"type": "LLM", "llm": {"text": ...}}``；也兼容旧测试里的纯字符串、
-        直接文本字段。HA 没识别时要把原生答案补播出来，不能只取顶层字符串。
-        """
-        answers = rec.get("answers") or []
-        for item in answers:
-            if isinstance(item, dict):
-                for key in ("tts", "llm", "text", "answer", "content"):
-                    value = item.get(key)
-                    if isinstance(value, dict):
-                        value = value.get("text")
-                    if isinstance(value, str) and value.strip():
-                        return value.strip()[:300]
-            elif isinstance(item, str):
-                text = item.strip()
-                if 0 < len(text) <= 80:
-                    return text
-        return ""
-
     def _reply_speaker(self, spk: dict) -> dict:
         # 配置里存的是 MiNA 的 uuid；同时兼容老条目可能存过的数字 miot did。
         return find_speaker_by_id(self.speakers, self.reply_did) or spk
@@ -510,7 +515,8 @@ class VoiceEngine:
     async def _ask_home_assistant(self, text: str) -> tuple[str, str]:
         """交给 HA 对话层；返回 (可朗读回复, 响应类型)。
 
-        HA 自己返回 error 时不把错误文案当成成功回复，交给上层回退。
+        HA 自己返回 error 时不把错误文案当成成功回复；上层据此不动音箱，
+        让小爱原生回答继续播放。
         """
         try:
             from homeassistant.components import conversation

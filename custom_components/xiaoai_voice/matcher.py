@@ -34,24 +34,6 @@ NAMED_DOMAINS = (
     "select",
 )
 
-# 这些只是"值得问 HA 一句"的粗线索，不是意图分类。猜错最多多问一次 HA；
-# HA 返回 error 时，桥会回退到小爱原答案或沉默，不会照着猜出来的意图执行。
-ASSISTANT_CUES = (
-    "几点", "时间", "几号", "星期", "日期", "天气", "温度", "湿度",
-    "电量", "电池", "多少电", "有电", "剩余电", "状态", "情况",
-    "你好", "你是谁", "笑话", "新闻", "闹钟", "提醒", "定时", "倒计时",
-    "播放", "放首", "音乐",
-    "什么", "怎么", "为什么", "如何", "多少", "哪", "谁", "吗", "呢",
-)
-
-# 没点名具体实体时，泛称设备 + 操作词才交给 HA；由 HA 判断能不能做。
-GENERIC_TARGETS = ("灯", "空调", "风扇", "窗帘", "插座", "开关", "电视", "音箱")
-ACTION_CUES = (
-    "打开", "开启", "关掉", "关闭", "关上", "开一下", "关一下",
-    "调", "设", "切换", "启动", "停止", "开", "关", "亮", "灭",
-)
-
-
 def has(text: str, words) -> bool:
     return any(word in text for word in words)
 
@@ -122,12 +104,12 @@ class Matcher:
 
     # ---------------------------------------------------------------- 筛选
     def prefilter(self, text: str) -> bool:
-        """只判断"要不要问 HA"，不判断这句话是什么意思。"""
+        """只问一件事：这句话有没有点名 HA 里实际存在的实体。
+
+        不从问法、动词或设备泛称猜测助手能力。小爱原生能答的天气、时间、
+        常识问答，只要没有提到 HA 里真实存在的名称或别名，就完全不接管。
+        """
         q = (text or "").strip()
         if not q:
             return False
-        if self.find_device(q)[0] is not None:
-            return True
-        if has(q, ASSISTANT_CUES):
-            return True
-        return any(target in q for target in GENERIC_TARGETS) and has(q, ACTION_CUES)
+        return self.find_device(q)[0] is not None
