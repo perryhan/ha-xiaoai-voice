@@ -1,7 +1,8 @@
-"""轮询小爱对话记录，把每一句变成 HA 里的动作或回答。
+"""轮询小爱对话记录，把该管的话交给 HA 对话层并朗读它的回复。
 
 替代原来跑在小主机上的 systemd 桥接（xiaoi-bridge.service）。
-所有"叫什么名字"的知识都在 HA 实体注册表里，这里只负责搬运。
+桥只负责搬运：是否点名了设备由 Matcher 粗筛，理解、执行、查询和回复
+全部由 Home Assistant 的 conversation 完成。
 """
 
 from __future__ import annotations
@@ -27,9 +28,6 @@ from .xiaomi.api import ConversationError, MinaClient, MiotClient
 
 _LOGGER = logging.getLogger(__name__)
 
-VERIFY_WAIT = 0.5
-VERIFY_POLL_INTERVAL = 0.03
-UNAVAILABLE = ("unavailable", "unknown", None)
 # 启动时先读一次历史建立基线；时间戳早于启动时刻太多的迟到记录也不再执行。
 # 宁可漏掉重启瞬间的一条指令，也绝不把已经执行过的旧指令再执行一遍。
 STARTUP_SKEW_MS = 2000
@@ -431,8 +429,7 @@ class VoiceEngine:
             mode == MODE_SELECT and self.matcher.prefilter(text)
         )
         if not takeover:
-            kind, payload = self.matcher.route(text)
-            _LOGGER.debug("[%s] 不接管：%s -> %s", mode, text, kind)
+            _LOGGER.debug("[%s] 不接管（粗筛未命中）：%s", mode, text)
             return
 
         gen = self.speaker.new_generation()
@@ -441,36 +438,15 @@ class VoiceEngine:
         # 不再在动作执行完后再发一遍 stop。
         preempt = self._schedule(self.speaker.arrival(target))
 
-        kind, payload = self.matcher.route(text)
-        if kind == "say":
-            if not silent:
-                await self._say(target, payload, preempt=preempt)
-            self._schedule(self.speaker.after(target, gen))
-            return
-
-        if kind == "action":
-            dev, on, reply = payload
-            watcher = self._schedule(self.speaker.during(target, gen))
-            warn = await self._turn(dev, on)
-            watcher.cancel()
-            if warn:
-                reply = warn
-            else:
-                self.counters["acted"] += 1
-            if not silent:
-                await self._say(target, reply, preempt=preempt)
-            else:
-                _LOGGER.debug("[silent] 已执行：%s -> %s", text, reply)
-            self._schedule(self.speaker.after(target, gen))
-            return
-
-        # 本地判不了 → 交给 HA 自己的意图引擎当裁判
-        speech = await self._ask_home_assistant(text)
+        # 所有候选话统一交给 HA 对话层；桥内不再解析动作、报时或查电量。
+        speech, response_type = await self._ask_home_assistant(text)
         if speech:
             if not silent:
                 await self._say(target, speech, preempt=preempt)
             else:
                 _LOGGER.debug("[silent] HA 已处理（不回话）：%s", text)
+            if response_type == "action_done":
+                self.counters["acted"] += 1
             self._schedule(self.speaker.after(target, gen))
             return
 
@@ -479,7 +455,7 @@ class VoiceEngine:
             self._schedule(self.speaker.after(target, gen))
             return
 
-        if self.mode == MODE_ALL:
+        if mode == MODE_ALL:
             # 全接管：不管小爱原来怎么答，都由我们收口，绝不沉默
             await self._say(target, "这个指令我还不认识。", preempt=preempt)
             self._schedule(self.speaker.after(target, gen))
@@ -524,63 +500,15 @@ class VoiceEngine:
             self.counters["spoke"] += 1
             self.notify()
 
-    async def _state(self, entity_id: str):
-        state = self.hass.states.get(entity_id)
-        return None if state is None else state.state
+    async def _ask_home_assistant(self, text: str) -> tuple[str, str]:
+        """交给 HA 对话层；返回 (可朗读回复, 响应类型)。
 
-    async def _wait_state(self, entity_id: str, expected: str, timeout: float):
-        """短间隔确认目标状态；一旦到位立即返回，不再固定等满 0.5 秒。"""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            current = await self._state(entity_id)
-            if current == expected:
-                return current
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return current
-            await asyncio.sleep(min(VERIFY_POLL_INTERVAL, remaining))
-
-    async def _turn(self, dev: dict, on: bool) -> str | None:
-        """执行开关；成功返回 None，没生效返回一句实话。"""
-        entity_id = dev["entity"]
-        domain = dev["domain"]
-        name = dev.get("name") or entity_id
-        service = ("open_cover" if on else "close_cover") if domain == "cover" else (
-            "turn_on" if on else "turn_off"
-        )
-        before = await self._state(entity_id)
-        if before in UNAVAILABLE:
-            await asyncio.sleep(0.6)
-            before = await self._state(entity_id)
-        if before in UNAVAILABLE:
-            return "现在连不上%s，蓝牙没有信号。" % name
-        try:
-            await self.hass.services.async_call(
-                domain, service, {"entity_id": entity_id}, blocking=True
-            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("调用 %s.%s 失败：%s", domain, service, err)
-            return "执行失败了。"
-        started = time.monotonic()
-        expect = ("open", "closed") if domain == "cover" else ("on", "off")
-        after = await self._wait_state(entity_id, expect[0] if on else expect[1], VERIFY_WAIT)
-        _LOGGER.debug(
-            "动作确认：%s 期望 %s，实际 %s（服务返回后 %.0fms）",
-            entity_id, expect[0] if on else expect[1], after,
-            (time.monotonic() - started) * 1000,
-        )
-        if after in UNAVAILABLE:
-            return "%s没连上，这次没执行成功。" % name
-        if after != (expect[0] if on else expect[1]):
-            return "%s现在还不确定，状态没有变过来。" % name
-        return None
-
-    async def _ask_home_assistant(self, text: str) -> str:
+        HA 自己返回 error 时不把错误文案当成成功回复，交给上层回退。
+        """
         try:
             from homeassistant.components import conversation
         except ImportError:
-            return ""
+            return "", ""
         try:
             result = await asyncio.wait_for(
                 conversation.async_converse(
@@ -590,14 +518,19 @@ class VoiceEngine:
             )
         except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
             _LOGGER.warning("HA 意图调用失败：%s", err)
-            return ""
+            return "", ""
         response = result.response
+        response_type = getattr(response.response_type, "value", response.response_type)
+        response_type = str(response_type or "")
         # 不限于 action_done：HA 的追问、拒绝、查询答案都由它自己给文案，我们照念
         speech = ((response.speech or {}).get("plain") or {}).get("speech") or ""
         speech = speech.strip()
+        if response_type == "error":
+            _LOGGER.debug("HA 未能识别 %s：%s", text, speech)
+            return "", response_type
         if speech:
             _LOGGER.debug(
                 "HA 意图结果 %s -> %s", response.response_type, speech
             )
-            return speech
-        return ""
+            return speech, response_type
+        return "", response_type

@@ -1,14 +1,13 @@
 # Xiaoai Voice Bridge (小爱语音桥)
 
-Turn what you say to your Xiaomi Xiaoai smart speaker into real Home Assistant actions — and have the speaker read HA's reply back to you.
+Let Home Assistant understand, act on and answer what you say to your Xiaomi Xiaoai smart speaker.
 
-Say **"Xiaoai, turn on the living room light"** to the speaker in your living room. Instead of blindly forwarding to Mi Home, Home Assistant handles the command directly using its own entities and replies through the Xiaoai speaker you choose.
+Say **"Xiaoai, turn on the living room light"** to the speaker in your living room. The bridge only listens, forwards the utterance and reads the answer aloud. Understanding intent, executing actions, querying state and composing the reply all belong to Home Assistant's conversation agent (Assist), which answers through the Xiaoai speaker you choose. Device names and aliases are read from HA only as a coarse routing hint; there are no hard-coded devices or intent rules in this integration.
 
 - **Sign in by QR or Xiaomi account and password.** No token pasting, no YAML. A confirmed QR scan finishes automatically.
 - **A pure integration that runs inside Home Assistant.** No add-on, no external bridge process or script — as long as HA can reach Xiaomi cloud.
-- Works with **all lights, switches, covers, fans and climate entities** in HA, matched by their names or aliases.
-- Tells the time and answers read-only battery questions from HA battery sensors, e.g. "how much battery does the bathroom light have?".
-- Other commands it cannot map (e.g. "how's the weather?") are delegated to Home Assistant's Assist.
+- Hands eligible utterances to Home Assistant's conversation agent: light, switch, cover, fan and climate actions, plus time, battery, status and general questions are understood and answered by HA. What it understands depends on the conversation agent, exposed entities and intents you configure in HA.
+- The bridge no longer hard-codes on/off words, reads battery sensors directly, tells the time or asks follow-up questions itself. If HA does not understand an utterance, the bridge does not guess an action from keywords.
 
 > Unofficial: this integration talks to Xiaomi cloud endpoints that are not publicly documented. It is a personal hobby project, not affiliated with Xiaomi or Home Assistant. The endpoints may change or break at any time.
 
@@ -38,18 +37,18 @@ If you already have a Xiaomi account configured, opening **Add integration** aga
 
 ## Usage
 
-1. Name your devices (or give them aliases) in Home Assistant, e.g. a light called "Living room light".
-2. Say to Xiaoai: **"Xiaoai, turn on the living room light"** / **"turn off the humidifier"**.
-3. A vague command such as "turn on the light" without naming a device gets a follow-up question.
-4. Simple questions like "what time is it?" are answered, as are read-only battery-sensor questions such as "how much battery does the bathroom light have?" or "PMX110 battery level" (state only; no device is changed). Other questions are handed to HA Assist.
+1. Name your devices (or give them aliases) in Home Assistant and expose the entities and battery sensors you want Assist to use, e.g. a light called "Living room light".
+2. Say to Xiaoai: **"Xiaoai, turn on the living room light"** / **"turn off the humidifier"**. The bridge forwards the utterance to HA's conversation agent, which acts and replies; the bridge only reads that reply aloud.
+3. A vague command such as "turn on the light" is only coarse-filtered and forwarded to HA; HA handles any follow-up. The bridge no longer parses on/off commands or generates its own follow-up questions.
+4. Questions such as "what time is it?", "how much battery does the bathroom light have?" or "PMX110 battery level" also go to HA's conversation agent. The bridge no longer reads sensors or tells the time locally. The built-in agent understands only a limited set of fixed phrasings; for more natural questions configure a conversation agent, sentence templates or the right exposed entities in HA.
 
 Choose one of three modes in **Settings → Devices & services → Xiaoai Voice → Configure** (the default is Selective takeover):
 
 | Mode | Behaviour |
 | --- | --- |
-| Selective takeover | Only take over commands that map to a light / switch / cover / fan / climate in HA; everything else stays with Xiaoai |
-| Full takeover | Handle every command in HA and reply, including questions passed to HA Assist |
-| Silent takeover | Still execute recognised commands, but never speak a reply |
+| Selective takeover | Only coarse-filter hits (a known HA entity/alias, or a question about time, battery, status, general knowledge, etc.) go to HA; if HA does not understand, fall back to Xiaoai's original answer |
+| Full takeover | Every utterance goes to HA's conversation agent and gets a reply; if HA does not understand, say explicitly "这个指令我还不认识。" |
+| Silent takeover | Every utterance still goes to HA, but the bridge neither speaks nor replies |
 
 In the same dialog you can pick which Xiaoai speaker should speak the replies and which speakers it should listen to. All Xiaoai speakers on the account are discovered automatically; speakers with the same name are numbered and mapped to their own device IDs. Old entries saved as `observe` are treated as Silent takeover.
 
@@ -100,7 +99,7 @@ Make sure you are scanning the image returned by Xiaomi's official endpoint, not
 It tries to stop the native answer through a Xiaomi cloud call and then asks the speaker to read HA's answer via Mi Home. Behaviour differs by model and firmware: some models only play HA's reply, others may let you hear part of the native answer first or cannot be stopped at all.
 
 **How does it know which device I mean?**
-Every phrase is matched against the names and aliases in the Home Assistant entity registry (only light, switch, cover, fan and climate domains are handled). Rename an entity or add an alias in HA and the integration picks it up — nothing is hard-coded.
+It does not parse actions. In Selective takeover it only uses the Home Assistant entity registry's names and aliases (lights, switches, covers, fans, climate and similar domains) as a coarse filter; a hit forwards the whole utterance to HA's conversation agent, which decides which device to control or whether to ask a follow-up. Renaming an entity or adding an alias updates the filter hint without changing the integration; what can actually be controlled depends on which entities you expose to Assist.
 
 **How often does it poll?**
 Starting with 0.13.10, only speakers whose **收音 · speaker name** switch is on are polled, with a combined ceiling of about **3 lightweight conversation-history requests per second**. A speaker with normal quota polls about once per second; a low-quota speaker is slowed **individually**, without delaying the others. Production measurements showed three speakers on one account returning different `X-Rate-Limit-Remaining` values: two were persistently low while one stayed at 30–31, so quota pacing is per speaker. **For a speaker reporting 27 or below, its interval slows to 2 seconds; at 17 or below, 3 seconds; at 8 or below, 4 seconds (0.25 requests/second); a missing quota header conservatively uses 2 seconds for that speaker.** As its readings recover, it speeds up individually along the same table. Combined traffic still never exceeds 3 requests/second.
