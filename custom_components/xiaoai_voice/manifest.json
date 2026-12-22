@@ -9,5 +9,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/perryhan/ha-xiaoai-voice/issues",
   "requirements": [],
-  "version": "0.13.9"
+  "version": "0.13.10"
 }

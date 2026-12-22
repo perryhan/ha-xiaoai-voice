@@ -34,11 +34,11 @@ UNAVAILABLE = ("unavailable", "unknown", None)
 # 宁可漏掉重启瞬间的一条指令，也绝不把已经执行过的旧指令再执行一遍。
 STARTUP_SKEW_MS = 2000
 MAX_SEEN = 200
-# 所有音箱合计的轮询预算（次/秒，见 const.py）。先到先排队的共享节拍器把总请求量
-# 压在预算内；单个监听源可独享全部预算，多选时按台数分摊。
-# 普通读取失败只让当前这台音箱独立退避（0.5→1→2→4→5 秒封顶），恢复成功后归零。
-# HTTP 429 则是账号级限流：立即停掉全部监听源，安静足够久后只放行一台探测，
-# 探测成功才恢复正常节拍。这样既不会把429重试成风暴，也不会让普通故障冻结其它音箱。
+# 所有音箱合计的轮询上限（次/秒，见 const.py）。共享节拍器只限制总请求量；
+# 配额读数、降速与429冷却全部按音箱 uuid 独立保存。生产实测：同一账号三台音箱
+# 各自返回不同的 X-Rate-Limit-Remaining，两台长期低配额，一台稳定30–31；
+# 429也只由其中一台触发。因此一台额度低或短暂限流，不应拖慢另外两台。
+# 普通读取失败仍只让当前这台独立退避（0.5→1→2→4→5 秒封顶），恢复成功后归零。
 BACKOFF_MIN = 0.5
 BACKOFF_MAX = 5.0
 # 云端显式 Retry-After 最多只给 0/1 秒，但实测封禁会持续数分钟；不能按它马上重试。
@@ -47,22 +47,13 @@ RETRY_AFTER_MAX = 60.0
 RATE_LIMIT_COOLDOWN_MIN = 300.0
 RATE_LIMIT_COOLDOWN_MAX = 600.0
 RATE_LIMIT_HEALTHY_SECONDS = 60.0
-# 夜间无人使用时 3 次/秒可让剩余配额稳定在 30–31；但白天主人自己喊小爱也会消耗
-# 同一账号的配额。等降到 10 再让已经太晚，因此在剩余配额开始下降时就主动降速，
-# 把轮询从 3 次/秒收至 1 次/秒，让桶里的余量留给真实语音；连续半分钟回到高水位再提速。
-# 生产 0.13.8 实测：429 刚恢复时 2 次/秒仍会把剩余配额抽干，随后又被封 300 秒。
-# 因此剩余越少档位越低；429 后先以 0.25 次/秒（每 4 秒一次）爬行，只降不升，
-# 直到所有监听音箱都回报剩余 ≥30 并连续保持半分钟，才直接恢复正常节拍。
-POLL_PRESSURE_BUDGET_PER_SECOND = 2.0
-RATE_LIMIT_PRESSURE_TIERS = ((8, 0.25), (17, 0.5), (27, 1.0))
-RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND = 0.25
-RATE_LIMIT_PRESSURE_WATER = 27
-RATE_LIMIT_PRESSURE_RECOVER_WATER = 30
-RATE_LIMIT_PRESSURE_RECOVER_SECONDS = 30.0
-# 剩余配额极低时的最后保险：额外缓让 2 秒，避免直接撞 429。
-RATE_LIMIT_LOW_WATER = 10
-RATE_LIMIT_SOFT_PAUSE = 2.0
-RECOVERY_PROBE_RETRY_DELAY = 1.0
+# 每台自己的两次成功轮询之间的等待秒数。共享节拍器仍把三台合计压在3次/秒内；
+# 正常音箱约每秒一次，低配额的只放慢它自己。数值来自实测：一台回满时约30–31；
+# 低配额音箱在每4秒一次的爬行档能逐步回升。429冷却结束后也按这张表自动爬行，
+# 不要求所有音箱同时回满，不会把整套系统锁死在最慢档。
+NORMAL_POLL_DELAY = 1.0
+UNKNOWN_QUOTA_DELAY = 2.0
+QUOTA_DELAY_TIERS = ((8, 4.0), (17, 3.0), (27, 2.0))
 
 
 class VoiceEngine:
@@ -100,17 +91,17 @@ class VoiceEngine:
         self._pace_lock = asyncio.Lock()
         self._next_request_at = 0.0
         self._request_spacing = 0.0
-        self._rate_limit_until = 0.0
-        self._rate_limit_strikes = 0
-        self._healthy_since: float | None = None
-        self._recovering = False
-        self._recovery_probe_inflight = False
-        self._recovery_event = asyncio.Event()
-        self._low_water_active = False
-        self._pressure_mode = False
-        self._pressure_healthy_since: float | None = None
-        self._pressure_budget = RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND
+        # 这些状态必须按台隔离：同一账号不同音箱的配额桶互不相同。
+        self._rate_limit_strikes: dict[str, int] = {
+            str(spk["uuid"]): 0 for spk in self.receivers
+        }
+        self._healthy_since: dict[str, float | None] = {
+            str(spk["uuid"]): None for spk in self.receivers
+        }
         self._speaker_remaining: dict[str, int | None] = {
+            str(spk["uuid"]): None for spk in self.receivers
+        }
+        self._last_poll_delay: dict[str, float | None] = {
             str(spk["uuid"]): None for spk in self.receivers
         }
         self._update_request_spacing()
@@ -123,26 +114,19 @@ class VoiceEngine:
         self.listeners: list = []
 
     # ---------------------------------------------------------------- 生命周期
-    def _pressure_budget_for(self, remaining: int) -> float:
-        for threshold, budget in RATE_LIMIT_PRESSURE_TIERS:
+    def _speaker_delay_for(self, remaining: int | None) -> float:
+        """仅决定这一台下次何时再轮询；缺配额头时保守减半。"""
+        if remaining is None:
+            return UNKNOWN_QUOTA_DELAY
+        for threshold, delay in QUOTA_DELAY_TIERS:
             if remaining <= threshold:
-                return min(budget, POLL_PRESSURE_BUDGET_PER_SECOND)
-        return POLL_PRESSURE_BUDGET_PER_SECOND
-
-    def _effective_budget(self) -> float:
-        if self._pressure_mode:
-            return min(
-                self._pressure_budget,
-                POLL_PRESSURE_BUDGET_PER_SECOND,
-                POLL_BUDGET_PER_SECOND,
-            )
-        return POLL_BUDGET_PER_SECOND
+                return delay
+        return NORMAL_POLL_DELAY
 
     def _update_request_spacing(self) -> None:
         count = max(1, len(self.receivers))
-        budget = self._effective_budget()
         self._request_spacing = max(
-            self.interval / count, 1.0 / budget
+            self.interval / count, 1.0 / POLL_BUDGET_PER_SECOND
         )
 
     def _start_poll_task(self, spk: dict) -> None:
@@ -263,198 +247,73 @@ class VoiceEngine:
             raise ConversationError("conversation records is not a list")
         return records
 
-    async def _wait_for_request_slot(self) -> bool:
-        """取得一次请求许可；返回 True 表示这是429恢复后的单台探测。
-
-        普通节拍在锁内预约时间、锁外等待；429冷却期间任何请求都不能发出。
-        冷却结束后只允许一个探测在途，其余协程等探测结果，避免同时重试。
-        """
-        reserved_due: float | None = None
+    async def _wait_for_request_slot(self) -> None:
+        """只取得全局限速下的一个请求名额；每台的冷却由各自轮询循环等待。"""
         while True:
-            if reserved_due is not None:
-                now = time.monotonic()
-                if now < reserved_due:
-                    await asyncio.sleep(reserved_due - now)
-                    continue
-                # 预约已到点。若等待期间出现429，丢弃这次预约，重新排队。
-                if self._recovering or now < self._rate_limit_until:
-                    reserved_due = None
-                    continue
-                return False
-            wait_for: asyncio.Event | None = None
-            sleep_for = 0.0
             async with self._pace_lock:
                 now = time.monotonic()
-                if now < self._rate_limit_until:
-                    sleep_for = self._rate_limit_until - now
-                elif self._recovering:
-                    if self._recovery_probe_inflight:
-                        wait_for = self._recovery_event
-                    elif now < self._next_request_at:
-                        sleep_for = self._next_request_at - now
-                    else:
-                        self._recovery_probe_inflight = True
-                        self._recovery_event.clear()
-                        return True
-                else:
-                    due = max(now, self._next_request_at)
-                    self._next_request_at = due + self._request_spacing
-                    if due <= now:
-                        return False
-                    reserved_due = due
-            if wait_for is not None:
-                await wait_for.wait()
-            elif sleep_for > 0:
-                await asyncio.sleep(sleep_for)
-            # 醒后重新检查：等待期间可能已有别的监听源收到429并把冷却后移。
+                due = max(now, self._next_request_at)
+                if due <= now:
+                    self._next_request_at = now + self._request_spacing
+                    return
+                sleep_for = due - now
+            await asyncio.sleep(sleep_for)
 
-    async def _enter_rate_limit(self, err: Exception | None) -> tuple[float, int]:
-        """HTTP 429 后冻结账号下全部轮询；同一波并发429只计一次冷却级别。"""
+    async def _enter_rate_limit(
+        self, speaker_key: str, err: Exception | None
+    ) -> tuple[float, int]:
+        """仅冻结触发 HTTP 429 的这台；重复限流只递增它自己的冷却级别。"""
         async with self._pace_lock:
             now = time.monotonic()
-            if now >= self._rate_limit_until:
-                self._rate_limit_strikes = min(self._rate_limit_strikes + 1, 3)
+            strikes = min(self._rate_limit_strikes.get(speaker_key, 0) + 1, 3)
+            self._rate_limit_strikes[speaker_key] = strikes
             cooldown = min(
                 RATE_LIMIT_COOLDOWN_MAX,
-                RATE_LIMIT_COOLDOWN_MIN * (2 ** (self._rate_limit_strikes - 1)),
+                RATE_LIMIT_COOLDOWN_MIN * (2 ** (strikes - 1)),
             )
             retry_after = getattr(err, "retry_after", None)
             if isinstance(retry_after, (int, float)) and retry_after > 0:
                 cooldown = max(cooldown, min(RETRY_AFTER_MAX, float(retry_after)))
-            self._rate_limit_until = max(self._rate_limit_until, now + cooldown)
-            self._next_request_at = max(self._next_request_at, self._rate_limit_until)
-            self._recovering = True
-            self._recovery_probe_inflight = False
-            self._recovery_event.clear()
-            self._healthy_since = None
-            self._low_water_active = False
-            # 429 说明桶已空。恢复探测成功后也先以最低档爬行，确认全部回满再提速。
-            self._pressure_mode = True
-            self._pressure_budget = min(
-                RATE_LIMIT_RECOVERY_BUDGET_PER_SECOND,
-                POLL_PRESSURE_BUDGET_PER_SECOND,
-            )
-            self._pressure_healthy_since = None
-            self._speaker_remaining = {
-                str(spk["uuid"]): None for spk in self.receivers
-            }
-            self._update_request_spacing()
-            return self._rate_limit_until - now, self._rate_limit_strikes
-
-    async def _release_recovery_probe(self) -> None:
-        """探测遇到非429错误时释放名额，让下一台稍后继续单台探测。"""
-        async with self._pace_lock:
-            if self._recovering and self._recovery_probe_inflight:
-                self._recovery_probe_inflight = False
-                self._recovery_event.set()
-                self._next_request_at = max(
-                    self._next_request_at,
-                    time.monotonic() + RECOVERY_PROBE_RETRY_DELAY,
-                )
+            self._healthy_since[speaker_key] = None
+            self._speaker_remaining[speaker_key] = None
+            return cooldown, strikes
 
     async def _note_poll_success(
-        self, was_probe: bool, remaining: int | None,
-        speaker_key: str | None = None,
-    ) -> None:
-        """记录成功和该台剩余配额；压力档只降不升，全部回满并稳定才恢复。"""
+        self, remaining: int | None, speaker_key: str,
+    ) -> float:
+        """记录该台配额并返回它下次轮询的等待秒数；绝不影响其它音箱。"""
         async with self._pace_lock:
             now = time.monotonic()
-            if speaker_key is None and len(self._speaker_remaining) == 1:
-                speaker_key = next(iter(self._speaker_remaining))
             if speaker_key in self._speaker_remaining:
                 self._speaker_remaining[speaker_key] = remaining
-            if was_probe and self._recovering:
-                self._recovering = False
-                self._recovery_probe_inflight = False
-                self._healthy_since = now
-                self._next_request_at = max(
-                    self._next_request_at, now + self._request_spacing
-                )
-                self._recovery_event.set()
-            elif self._rate_limit_strikes:
-                if self._healthy_since is None:
-                    self._healthy_since = now
-                elif now - self._healthy_since >= RATE_LIMIT_HEALTHY_SECONDS:
-                    self._rate_limit_strikes = 0
-                    self._healthy_since = None
-            if remaining is None:
-                if self._pressure_mode:
-                    self._pressure_healthy_since = None
-                return
-            if not self._pressure_mode:
-                if remaining > RATE_LIMIT_PRESSURE_WATER:
-                    return
-                self._pressure_mode = True
-                self._pressure_healthy_since = None
-                self._pressure_budget = self._pressure_budget_for(remaining)
-                self._update_request_spacing()
-                self._next_request_at = max(
-                    self._next_request_at, now + self._request_spacing
-                )
+            if self._rate_limit_strikes.get(speaker_key, 0):
+                if self._healthy_since.get(speaker_key) is None:
+                    self._healthy_since[speaker_key] = now
+                elif (
+                    now - self._healthy_since[speaker_key]
+                    >= RATE_LIMIT_HEALTHY_SECONDS
+                ):
+                    self._rate_limit_strikes[speaker_key] = 0
+                    self._healthy_since[speaker_key] = None
+            delay = self._speaker_delay_for(remaining)
+            previous = self._last_poll_delay.get(speaker_key)
+            self._last_poll_delay[speaker_key] = delay
+            if previous is not None and delay > previous + 1e-9:
                 _LOGGER.warning(
-                    "小米剩余配额降到%d，轮询主动降到合计%.2f次/秒；"
-                    "保留余量给真实语音",
-                    remaining, self._effective_budget(),
+                    "小米配额读数 [%s] 为%s，仅将该台轮询间隔放慢到 %.1fs；"
+                    "其他台不受影响",
+                    speaker_key, "未知" if remaining is None else remaining, delay,
                 )
-            else:
-                if remaining <= RATE_LIMIT_PRESSURE_WATER:
-                    wanted = self._pressure_budget_for(remaining)
-                    if wanted < self._pressure_budget - 1e-9:
-                        self._pressure_budget = wanted
-                        self._update_request_spacing()
-                        _LOGGER.warning(
-                            "小米剩余配额仍偏低（%d），轮询进一步降到合计"
-                            "%.2f次/秒；保留余量给真实语音",
-                            remaining, self._effective_budget(),
-                        )
-                    self._pressure_healthy_since = None
-                    self._next_request_at = max(
-                        self._next_request_at, now + self._request_spacing
-                    )
-                else:
-                    all_high = bool(self._speaker_remaining) and all(
-                        value is not None
-                        and value >= RATE_LIMIT_PRESSURE_RECOVER_WATER
-                        for value in self._speaker_remaining.values()
-                    )
-                    if all_high:
-                        if self._pressure_healthy_since is None:
-                            self._pressure_healthy_since = now
-                        elif (
-                            now - self._pressure_healthy_since
-                            >= RATE_LIMIT_PRESSURE_RECOVER_SECONDS
-                        ):
-                            self._pressure_mode = False
-                            self._pressure_healthy_since = None
-                            self._pressure_budget = POLL_PRESSURE_BUDGET_PER_SECOND
-                            self._update_request_spacing()
-                            self._next_request_at = min(
-                                self._next_request_at, now + self._request_spacing
-                            )
-                            _LOGGER.info(
-                                "小米剩余配额已稳定（%d），轮询恢复至 %.1f 次/秒",
-                                remaining, POLL_BUDGET_PER_SECOND,
-                            )
-                    else:
-                        self._pressure_healthy_since = None
-            if remaining <= RATE_LIMIT_LOW_WATER:
-                self._next_request_at = max(
-                    self._next_request_at, now + RATE_LIMIT_SOFT_PAUSE
+            elif previous is not None and delay < previous - 1e-9:
+                _LOGGER.info(
+                    "小米配额读数 [%s] 回升到%s，仅将该台轮询间隔恢复到 %.1fs",
+                    speaker_key, "未知" if remaining is None else remaining, delay,
                 )
-                if not self._low_water_active:
-                    self._low_water_active = True
-                    _LOGGER.warning(
-                        "小米剩余配额偏低（%d），主动让出 %.0fs；当前预算 %.1f 次/秒",
-                        remaining, RATE_LIMIT_SOFT_PAUSE, self._effective_budget(),
-                    )
-            elif self._low_water_active:
-                self._low_water_active = False
-                _LOGGER.info("小米剩余配额已恢复（%d）", remaining)
-            if self._pressure_mode:
-                _LOGGER.debug(
-                    "配额读数 [%s] 剩余=%s；压力档合计 %.2f 次/秒",
-                    speaker_key, remaining, self._effective_budget(),
-                )
+            _LOGGER.debug(
+                "配额读数 [%s] 剩余=%s；该台间隔 %.1fs；全局限速 %.2f 次/秒",
+                speaker_key, remaining, delay, POLL_BUDGET_PER_SECOND,
+            )
+            return delay
 
     def _failure_delay(self, failures: int, err: Exception | None) -> float:
         """指数退避封顶；若云端显式要求 Retry-After，则尊重它。"""
@@ -480,7 +339,7 @@ class VoiceEngine:
                 await asyncio.sleep(delay)
             if self._stopping:
                 return
-            was_probe = await self._wait_for_request_slot()
+            await self._wait_for_request_slot()
             if self._stopping:
                 return
 
@@ -489,9 +348,6 @@ class VoiceEngine:
             try:
                 records = await self._fetch_records(hardware, device_uuid)
             except asyncio.CancelledError:
-                if was_probe and self._recovering and self._recovery_probe_inflight:
-                    self._recovery_probe_inflight = False
-                    self._recovery_event.set()
                 raise
             except Exception as err:  # noqa: BLE001
                 error = err
@@ -501,17 +357,17 @@ class VoiceEngine:
                 failures = self._poll_failures.get(device_uuid, 0) + 1
                 self._poll_failures[device_uuid] = failures
                 if getattr(error, "status", None) == 429:
-                    delay = 0.0
-                    pause, strikes = await self._enter_rate_limit(error)
+                    pause, strikes = await self._enter_rate_limit(
+                        device_uuid, error
+                    )
+                    delay = pause
                     _LOGGER.warning(
-                        "[%s] 触发小米限流（HTTP 429），全账号 %d 台暂停轮询 %.0fs"
-                        "（第 %d 次冷却）；安静结束后先只探测一台",
-                        spk.get("name"), len(self.receivers), pause, strikes,
+                        "[%s] 触发小米限流（HTTP 429），仅本台暂停轮询 %.0fs"
+                        "（第 %d 次冷却）；其他台继续正常监听",
+                        spk.get("name"), pause, strikes,
                     )
                     continue
                 delay = self._failure_delay(failures, error)
-                if was_probe:
-                    await self._release_recovery_probe()
                 if failures == 1 or failures % 10 == 0:
                     detail = str(error) if error is not None else "未读到记录"
                     _LOGGER.warning(
@@ -522,16 +378,14 @@ class VoiceEngine:
 
             previous_failures = self._poll_failures.get(device_uuid, 0)
             self._poll_failures[device_uuid] = 0
-            await self._note_poll_success(
-                was_probe, getattr(records, "rate_remaining", None), device_uuid
+            delay = await self._note_poll_success(
+                getattr(records, "rate_remaining", None), device_uuid
             )
             if previous_failures:
                 _LOGGER.info(
                     "[%s] 轮询已恢复（此前连续失败 %d 次）",
                     spk.get("name"), previous_failures,
                 )
-            delay = self.interval
-
             if not primed:
                 # 第一次成功读取只建立基线：把当时已有的历史全部记为已见，
                 # 不调用处理/执行；此后出现的新记录才允许触发动作。
