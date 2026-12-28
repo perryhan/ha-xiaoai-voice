@@ -1,0 +1,79 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Xiaoai Voice Bridge · Choose a sign-in method",
+        "description": "Each Xiaomi account signs in and is managed independently. Sign-in information is stored only on this Home Assistant instance.",
+        "menu_options": {
+          "qr": "Sign in with QR code (recommended)",
+          "password": "Sign in with account and password"
+        }
+      },
+      "scan": {
+        "title": "Xiaoai Voice Bridge · QR code sign-in"
+      },
+      "retry": {
+        "title": "Sign-in was not completed",
+        "description": "The QR code may have expired or the network connection may have been interrupted. You can generate a new code and try again.",
+        "submit": "Generate a new QR code"
+      },
+      "password": {
+        "title": "Xiaoai Voice Bridge · Account and password sign-in",
+        "description": "Enter your Xiaomi account (phone number, email address, or Xiaomi ID) and password. Your password is used only for this sign-in and is not saved.",
+        "data": {
+          "username": "Xiaomi account",
+          "password": "Password"
+        },
+        "submit": "Sign in"
+      },
+      "accounts": {
+        "title": "Xiaoai Voice Bridge · Choose a Xiaomi account",
+        "description": "This Home Assistant instance has {count} Xiaomi accounts added.\n\nEach Xiaomi account is a separate entry: its sign-in credentials, speakers, entities, and settings belong only to that account and are not shared.\n\nSelect an existing account below to view its details. To add another Xiaomi account, select “+ Add new Xiaomi account” and sign in."
+      },
+      "existing_account": {
+        "title": "This is an existing Xiaomi account: {account}",
+        "description": "You selected **Xiaomi account {account}**, which has already been added and currently has {speaker_count} speakers configured.\n\nXiaoai Voice Bridge manages each Xiaomi account separately: every account is its own entry, and its sign-in credentials, speakers, entities, and settings belong only to that account and are not shared.\n\nThis account does not need to be added again. To adjust which speakers it listens to, how it replies, or its operating mode, go back and use the “Xiaoai Voice Bridge · {account}” entry or its card.\n\nTo add another Xiaomi account, select “Back to account list” below, then select “+ Add new Xiaomi account”.",
+        "submit": "Back to account list"
+      }
+    },
+    "progress": {
+      "waiting_for_scan": "{qr_image}\n\nWaiting for you to scan with your phone…\n\nFollow Xiaomi's official instructions: on a Xiaomi phone or tablet, open “Settings → Xiaomi Account” and scan to sign in, or use another QR code scanner to scan the code above.\n\nAfter scanning, confirm sign-in on your phone. **Setup will finish automatically here; there is no need to press any more buttons.**\n\nIf the code cannot be scanned, close this dialog and use “Sign in with account and password” instead. The QR code is valid for about 4 minutes."
+    },
+    "error": {
+      "qr_timeout": "QR code sign-in was not completed (the QR code may have expired or the network connection may have been interrupted). Please generate a new code.",
+      "token_failed": "Failed to obtain sign-in credentials. Please try again.",
+      "missing_credentials": "Enter your Xiaomi account and password.",
+      "invalid_auth": "The account or password is incorrect. Check them and try again.",
+      "otp_required": "Xiaomi requires additional verification by SMS or email for this account, so password sign-in cannot be completed. Use QR code sign-in instead.",
+      "captcha_required": "Xiaomi requires a CAPTCHA, so password sign-in cannot be completed. Use QR code sign-in instead.",
+      "rate_limited": "Too many attempts. Xiaomi has temporarily limited sign-in attempts; please wait and try again, or use QR code sign-in.",
+      "network": "Could not connect to Xiaomi's account service. Check your network connection and try again.",
+      "login_failed": "Sign-in failed. Please try again later or use QR code sign-in.",
+      "unknown": "Something went wrong. Please try again."
+    },
+    "abort": {
+      "qr_request_failed": "Could not request a QR code from Xiaomi. Check that Home Assistant can reach Xiaomi Cloud.",
+      "speaker_list_failed": "Failed to retrieve the speaker list. Please try again later.",
+      "no_speaker": "This Xiaomi account has no available Xiaoai speakers.",
+      "already_configured": "This Xiaomi account has already been added. Each Xiaomi account is a separate entry; go back to the account list and select the existing account instead of adding it again.",
+      "unknown": "An unknown error occurred. Please add the integration again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Xiaoai Voice Bridge settings",
+        "data": {
+          "mode": "Operating mode",
+          "reply_did": "Speaker used for replies",
+          "receive_uuids": "Speakers to listen to"
+        },
+        "data_description": {
+          "mode": "Selective takeover: only respond to commands that can be matched to devices in your home. Full takeover: Home Assistant executes and responds to all commands. Silent takeover: recognized commands are still executed, but no speech is played and no reply is spoken.",
+          "reply_did": "Choose which online Xiaoai speaker announces Home Assistant's replies. It does not have to be the same speaker that listens to commands. When speakers share a name, their position in the list is shown.",
+          "receive_uuids": "Choose which online speakers to listen to. Only the selected speakers are polled, and the commands they receive are handled by the voice bridge. All online speakers are selected by default. For easier per-speaker control on the dashboard—such as toggling listening, changing the reply speaker, or testing playback—go to “Overview → top-right menu → Edit → Add card → Entities”, search for “Xiaoai Voice Bridge”, and select the “Listen · …” switch, “Speaker used for replies” dropdown, “Test voice · …” button, or “Operating mode” dropdown. You can also find them in the entity list under “Settings → Devices & services → Xiaoai Voice Bridge”."
+        }
+      }
+    }
+  }
+}

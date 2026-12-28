@@ -2,76 +2,76 @@
   "config": {
     "step": {
       "user": {
-        "title": "小爱语音桥 · 选择登录方式",
-        "description": "每个小米账号独立登录、独立管理。登录信息只保存在这台 Home Assistant 上。",
+        "title": "Xiaoai Voice Bridge · Choose a sign-in method",
+        "description": "Each Xiaomi account signs in and is managed independently. Sign-in information is stored only on this Home Assistant instance.",
         "menu_options": {
-          "qr": "扫码登录（推荐）",
-          "password": "账号密码登录"
+          "qr": "Sign in with QR code (recommended)",
+          "password": "Sign in with account and password"
         }
       },
       "scan": {
-        "title": "小爱语音桥 · 扫码登录"
+        "title": "Xiaoai Voice Bridge · QR code sign-in"
       },
       "retry": {
-        "title": "登录没有完成",
-        "description": "二维码可能已过期或网络中断。可以重新生成一张再试一次。",
-        "submit": "重新生成二维码"
+        "title": "Sign-in was not completed",
+        "description": "The QR code may have expired or the network connection may have been interrupted. You can generate a new code and try again.",
+        "submit": "Generate a new QR code"
       },
       "password": {
-        "title": "小爱语音桥 · 账号密码登录",
-        "description": "输入小米账号（手机号、邮箱或小米 ID）和密码。密码只用于本次登录，不会保存。",
+        "title": "Xiaoai Voice Bridge · Account and password sign-in",
+        "description": "Enter your Xiaomi account (phone number, email address, or Xiaomi ID) and password. Your password is used only for this sign-in and is not saved.",
         "data": {
-          "username": "小米账号",
-          "password": "密码"
+          "username": "Xiaomi account",
+          "password": "Password"
         },
-        "submit": "登录"
+        "submit": "Sign in"
       },
       "accounts": {
-        "title": "小爱语音桥 · 选择小米账号",
-        "description": "这台 Home Assistant 已添加 {count} 个小米账号。\n\n每个小米账号都是独立条目：登录凭证、音箱、实体和设置只属于该账号，互不共用。\n\n点下面的已有账号可以查看说明；要接入另一个小米账号，请点「＋ 添加新的小米账号」并登录。"
+        "title": "Xiaoai Voice Bridge · Choose a Xiaomi account",
+        "description": "This Home Assistant instance has {count} Xiaomi accounts added.\n\nEach Xiaomi account is a separate entry: its sign-in credentials, speakers, entities, and settings belong only to that account and are not shared.\n\nSelect an existing account below to view its details. To add another Xiaomi account, select “+ Add new Xiaomi account” and sign in."
       },
       "existing_account": {
-        "title": "这是已有小米账号：{account}",
-        "description": "你点的是已经添加过的 **小米账号 {account}**，当前配置了 {speaker_count} 台音箱。\n\n小爱语音桥按小米账号分别管理：每个账号都是独立条目，登录凭证、音箱、实体和设置只属于这个账号，互不共用。\n\n这个账号不需要重复添加。要调整它的收音、回话或工作模式，请返回后在「小爱语音桥 · {account}」条目或卡片里操作。\n\n如果要接入另一个小米账号，请点下面的「返回账号列表」，再选择「＋ 添加新的小米账号」。",
-        "submit": "返回账号列表"
+        "title": "This is an existing Xiaomi account: {account}",
+        "description": "You selected **Xiaomi account {account}**, which has already been added and currently has {speaker_count} speakers configured.\n\nXiaoai Voice Bridge manages each Xiaomi account separately: every account is its own entry, and its sign-in credentials, speakers, entities, and settings belong only to that account and are not shared.\n\nThis account does not need to be added again. To adjust which speakers it listens to, how it replies, or its operating mode, go back and use the “Xiaoai Voice Bridge · {account}” entry or its card.\n\nTo add another Xiaomi account, select “Back to account list” below, then select “+ Add new Xiaomi account”.",
+        "submit": "Back to account list"
       }
     },
     "progress": {
-      "waiting_for_scan": "{qr_image}\n\n等待手机扫码…\n\n请按小米官方提示：使用小米手机或平板，点击「设置 → 小米账号」后扫码登录，或使用其他扫码工具扫描上方二维码。\n\n扫码后在手机上确认登录，**这里会自动完成添加，无需再点任何按钮**。\n\n若扫不出来，可关闭对话框后改用「账号密码登录」。二维码约 4 分钟有效。"
+      "waiting_for_scan": "{qr_image}\n\nWaiting for you to scan with your phone…\n\nFollow Xiaomi's official instructions: on a Xiaomi phone or tablet, open “Settings → Xiaomi Account” and scan to sign in, or use another QR code scanner to scan the code above.\n\nAfter scanning, confirm sign-in on your phone. **Setup will finish automatically here; there is no need to press any more buttons.**\n\nIf the code cannot be scanned, close this dialog and use “Sign in with account and password” instead. The QR code is valid for about 4 minutes."
     },
     "error": {
-      "qr_timeout": "扫码登录没有完成（二维码可能已过期或网络中断），请重新生成。",
-      "token_failed": "换取登录凭证失败，请重试。",
-      "missing_credentials": "请输入小米账号和密码。",
-      "invalid_auth": "账号或密码不正确，请检查后重试。",
-      "otp_required": "这个账号被小米要求短信或邮箱二次验证，当前密码登录无法完成，请改用扫码登录。",
-      "captcha_required": "小米要求输入图形验证码，当前密码登录无法完成，请改用扫码登录。",
-      "rate_limited": "尝试次数过多，已被小米暂时限制，请稍后再试或改用扫码登录。",
-      "network": "连接小米账号服务失败，请检查网络后重试。",
-      "login_failed": "登录失败，请稍后重试或改用扫码登录。",
-      "unknown": "出了点问题，请重试。"
+      "qr_timeout": "QR code sign-in was not completed (the QR code may have expired or the network connection may have been interrupted). Please generate a new code.",
+      "token_failed": "Failed to obtain sign-in credentials. Please try again.",
+      "missing_credentials": "Enter your Xiaomi account and password.",
+      "invalid_auth": "The account or password is incorrect. Check them and try again.",
+      "otp_required": "Xiaomi requires additional verification by SMS or email for this account, so password sign-in cannot be completed. Use QR code sign-in instead.",
+      "captcha_required": "Xiaomi requires a CAPTCHA, so password sign-in cannot be completed. Use QR code sign-in instead.",
+      "rate_limited": "Too many attempts. Xiaomi has temporarily limited sign-in attempts; please wait and try again, or use QR code sign-in.",
+      "network": "Could not connect to Xiaomi's account service. Check your network connection and try again.",
+      "login_failed": "Sign-in failed. Please try again later or use QR code sign-in.",
+      "unknown": "Something went wrong. Please try again."
     },
     "abort": {
-      "qr_request_failed": "无法向小米申请二维码，请检查 Home Assistant 能否访问小米云。",
-      "speaker_list_failed": "拉取音箱列表失败，请稍后重试。",
-      "no_speaker": "这个小米账号下没有可用的小爱音箱。",
-      "already_configured": "这个小米账号已经添加过了。每个小米账号是独立条目，请返回账号列表选择已有账号，无需重复添加。",
-      "unknown": "未知错误，请重新添加。"
+      "qr_request_failed": "Could not request a QR code from Xiaomi. Check that Home Assistant can reach Xiaomi Cloud.",
+      "speaker_list_failed": "Failed to retrieve the speaker list. Please try again later.",
+      "no_speaker": "This Xiaomi account has no available Xiaoai speakers.",
+      "already_configured": "This Xiaomi account has already been added. Each Xiaomi account is a separate entry; go back to the account list and select the existing account instead of adding it again.",
+      "unknown": "An unknown error occurred. Please add the integration again."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "小爱语音桥设置",
+        "title": "Xiaoai Voice Bridge settings",
         "data": {
-          "mode": "工作模式",
-          "reply_did": "用哪台音箱回答",
-          "receive_uuids": "听哪些音箱的话"
+          "mode": "Operating mode",
+          "reply_did": "Speaker used for replies",
+          "receive_uuids": "Speakers to listen to"
         },
         "data_description": {
-          "mode": "选择性接管：只回应能对应到家里设备的指令；全部接管：所有指令由 HA 执行并回答；静默接管：识别到的指令照常执行，但不发声、不回话。",
-          "reply_did": "选择由哪一台在线的小爱音箱播报 Home Assistant 的回答；不必和收音的是同一台。同名音箱会标出第几台。",
-          "receive_uuids": "选择听哪些在线音箱的话；只轮询这里选中的音箱，它们收到的指令由语音桥接管。默认全部在线音箱。要更顺手地在概览逐台开关收音、切换回话音箱或单独试音，请进入「概览 → 右上角编辑 → 添加卡片 → 实体」，搜索「小爱语音桥」，选择「收音 · …」开关、「用哪台音箱回答」下拉、「试音 · …」按钮或「工作模式」下拉即可。也可在设置 → 设备与服务 → 小爱语音桥的实体列表里找到它们。"
+          "mode": "Selective takeover: only respond to commands that can be matched to devices in your home. Full takeover: Home Assistant executes and responds to all commands. Silent takeover: recognized commands are still executed, but no speech is played and no reply is spoken.",
+          "reply_did": "Choose which online Xiaoai speaker announces Home Assistant's replies. It does not have to be the same speaker that listens to commands. When speakers share a name, their position in the list is shown.",
+          "receive_uuids": "Choose which online speakers to listen to. Only the selected speakers are polled, and the commands they receive are handled by the voice bridge. All online speakers are selected by default. For easier per-speaker control on the dashboard—such as toggling listening, changing the reply speaker, or testing playback—go to “Overview → top-right menu → Edit → Add card → Entities”, search for “Xiaoai Voice Bridge”, and select the “Listen · …” switch, “Speaker used for replies” dropdown, “Test voice · …” button, or “Operating mode” dropdown. You can also find them in the entity list under “Settings → Devices & services → Xiaoai Voice Bridge”."
         }
       }
     }
