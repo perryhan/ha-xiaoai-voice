@@ -36,6 +36,7 @@ def _b(key: str) -> str:
 
 __all__ = [
     "QRLogin",
+    "XiaoaiAuthError",
     "PasswordLoginError",
     "ConversationError",
     "ConversationRecords",
@@ -115,6 +116,10 @@ _SERVICE_UA = (
 )
 
 
+class XiaoaiAuthError(RuntimeError):
+    """小米登录或刷新凭证失效；调用方应停止重试并请求用户重新登录。"""
+
+
 class PasswordLoginError(Exception):
     """账号密码登录失败；reason 用于配置流程的本地化错误提示。"""
 
@@ -154,9 +159,13 @@ class QRLogin:
         )
         async with asyncio.timeout(15):
             async with self._session.get(url, headers={"User-Agent": UA}) as resp:
-                data = json.loads(_strip(await resp.text()))
-        if data.get("code") != 0 or not data.get("qr"):
-            raise RuntimeError(f"申请二维码失败: {data}")
+                text = await resp.text()
+        try:
+            data = json.loads(_strip(text))
+        except ValueError:
+            raise RuntimeError("申请二维码失败：响应无法解析") from None
+        if not isinstance(data, dict) or data.get("code") != 0 or not data.get("qr"):
+            raise RuntimeError("申请二维码失败")
         self.qr_url = data["qr"]
         self.login_url = data.get("loginUrl", "")
         self.poll_url = data.get("lp", "")
@@ -190,13 +199,17 @@ class QRLogin:
                         self.poll_url, headers={"User-Agent": UA}
                     )
                     data = json.loads(_strip(await resp.text()))
-            except (TimeoutError, aiohttp.ClientError):
+            except (TimeoutError, aiohttp.ClientError, ValueError):
                 continue
             # 手机刚扫到码时轮询接口就可能先返回 userId/passToken，但此时
             # 用户还没在手机上点「确认登录」，立刻拿它换 token 会失败。
             # 旧桥接一直以出现 location 作为“已确认、可以换 token”的信号；
             # 这里必须等同一个最终状态，否则会把一次扫码浪费在中间态上。
-            if data.get("location") and data.get("passToken"):
+            if (
+                isinstance(data, dict)
+                and data.get("location")
+                and data.get("passToken")
+            ):
                 return data
             await asyncio.sleep(1.0)
         raise TimeoutError("二维码超时，请重新生成")
@@ -234,9 +247,14 @@ async def password_login(
                     headers={**headers, "Cookie": cookies},
                 ) as resp:
                     raw = await resp.text()
-            return json.loads(_strip(raw))
-        except (TimeoutError, aiohttp.ClientError, ValueError) as err:
+            data = json.loads(_strip(raw))
+        except ValueError:
+            raise PasswordLoginError("network") from None
+        except (TimeoutError, aiohttp.ClientError) as err:
             raise PasswordLoginError("network") from err
+        if not isinstance(data, dict):
+            raise PasswordLoginError("network")
+        return data
 
     resp = await call(f"serviceLogin?sid={sid}&_json=true")
     if resp.get("code") != 0:
@@ -304,21 +322,27 @@ async def service_token(
     }
     async with asyncio.timeout(20):
         async with session.get(url, headers=headers) as resp:
-            data = json.loads(_strip(await resp.text()))
+            text = await resp.text()
+    try:
+        data = json.loads(_strip(text))
+    except ValueError:
+        raise RuntimeError("小米登录接口返回了无法解析的响应") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("小米登录接口返回了无法解析的响应")
     if data.get("code") != 0:
-        raise RuntimeError(f"serviceLogin 失败: {data.get('code')} {data.get('desc')}")
+        raise XiaoaiAuthError("小米登录凭证无效，请重新登录")
 
     location = data.get("location")
     nonce = data.get("nonce")
     ssecurity = data.get("ssecurity")
     if not location or not nonce or not ssecurity:
-        raise RuntimeError("serviceLogin 未返回 location/nonce/ssecurity")
+        raise XiaoaiAuthError("小米登录响应缺少必要凭证，请重新登录")
 
     nsec = f"nonce={nonce}&{ssecurity}"
     client_sign = quote(base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode())
     token = await _follow_for_token(session, location, client_sign, headers)
     if not token:
-        raise RuntimeError("302 链里没有 serviceToken")
+        raise XiaoaiAuthError("小米登录未返回服务令牌，请重新登录")
     return {"service_token": token, "ssecurity": ssecurity, "user_id": user_id}
 
 
@@ -494,7 +518,11 @@ class MinaClient:
                         retry_headers = {
                             str(key): str(value) for key, value in retry.headers.items()
                         }
-                        return retry.status, await retry.text(), retry_headers
+                        retry_status = retry.status
+                        retry_text = await retry.text()
+                    if retry_status == 401:
+                        raise XiaoaiAuthError("小米接口登录已失效，请重新登录")
+                    return retry_status, retry_text, retry_headers
                 return resp.status, text, response_headers
 
     async def device_list(self) -> list:
@@ -588,19 +616,19 @@ class MinaClient:
             form={"message": json.dumps(message, ensure_ascii=False, separators=(",", ":"))},
         )
         if status != 200:
-            return {"code": -1, "message": f"HTTP {status}: {text[:200]}"}
+            return {"code": -1, "message": f"HTTP {status}"}
         try:
             data = json.loads(text)
         except ValueError:
-            return {"code": -1, "message": text[:200]}
+            return {"code": -1, "message": "响应解析失败"}
         if not isinstance(data, dict):
-            return {"code": -1, "message": str(data)[:200]}
+            return {"code": -1, "message": "响应格式错误"}
         inner = data.get("data")
         if isinstance(inner, str):
             try:
                 inner = json.loads(inner)
             except ValueError:
-                return {"code": -1, "message": inner[:200]}
+                return {"code": -1, "message": "设备响应格式错误"}
         if not isinstance(inner, dict):
             inner = {}
         data["data"] = inner
@@ -673,12 +701,12 @@ class MiotClient:
         try:
             plain = sg.response_decrypt(signed, text)
             return json.loads(plain)
-        except (ValueError, binascii.Error) as err:
+        except (ValueError, binascii.Error):
             # 有些反向代理/中转会直接返回明文 JSON，容错一次
             try:
                 return json.loads(text)
             except ValueError:
-                return {"code": -1, "message": f"解密失败: {err}"}
+                return {"code": -1, "message": "响应解析失败"}
 
     async def play_text(
         self, did: str, text: str, *, siid: int = 7, aiid: int = 3

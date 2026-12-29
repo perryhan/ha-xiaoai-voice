@@ -2,6 +2,7 @@
 
 算法来源：micloud/miutils.py（社区实现的忠实复刻）
   - gen_nonce / signed_nonce / gen_enc_signature / generate_enc_params / rc4
+  版权与 MIT 许可全文见同目录的 THIRD_PARTY_NOTICES.md。
 MIoT 接口要求：参数整体 RC4 加密，且 RC4 密钥流先丢弃 1024 字节。
 """
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 
 from homeassistant.core import Context, HomeAssistant
 
@@ -24,7 +25,7 @@ from .const import (
 )
 from .matcher import Matcher
 from .speaker import Speaker
-from .xiaomi.api import ConversationError, MinaClient, MiotClient
+from .xiaomi.api import ConversationError, MinaClient, MiotClient, XiaoaiAuthError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class VoiceEngine:
         interval: float,
         reply_did: str,
         receive_uuids: list[str] | None = None,
+        reauth_callback: Callable[[], None] | None = None,
     ) -> None:
         self.hass = hass
         self.mina = mina
@@ -116,6 +118,8 @@ class VoiceEngine:
         self.counters = {"heard": 0, "acted": 0, "spoke": 0}
         self.last_text = ""
         self.listeners: list = []
+        self._reauth_callback = reauth_callback
+        self._reauth_requested = False
 
     # ---------------------------------------------------------------- 生命周期
     def _speaker_delay_for(self, remaining: int | None) -> float:
@@ -132,6 +136,28 @@ class VoiceEngine:
         self._request_spacing = max(
             self.interval / count, 1.0 / POLL_BUDGET_PER_SECOND
         )
+
+    def _stop_for_auth_failure(self, err: Exception) -> None:
+        """登录失效时停止本引擎所有轮询，并且只触发一次重新登录流程。"""
+        _LOGGER.warning(
+            "小米登录已失效（%s），停止轮询并请求重新登录", type(err).__name__
+        )
+        self._stopping = True
+        current = asyncio.current_task()
+        for task in list(self._tasks.values()) + list(self._inflight):
+            if task is not current and not task.done():
+                task.cancel()
+        if self._reauth_requested:
+            return
+        self._reauth_requested = True
+        callback = self._reauth_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception as callback_err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "启动重新登录流程失败（%s）", type(callback_err).__name__
+                )
 
     def _start_poll_task(self, spk: dict) -> None:
         uuid = str(spk["uuid"])
@@ -356,9 +382,16 @@ class VoiceEngine:
                 records = await self._fetch_records(hardware, device_uuid)
             except asyncio.CancelledError:
                 raise
+            except XiaoaiAuthError as err:
+                self._stop_for_auth_failure(err)
+                return
             except Exception as err:  # noqa: BLE001
                 error = err
-                _LOGGER.debug("启动/轮询失败 device=%s: %s", device_uuid, err)
+                _LOGGER.debug(
+                    "启动/轮询失败 device=%s（%s）",
+                    device_uuid,
+                    type(err).__name__,
+                )
 
             if error is not None or records is None:
                 failures = self._poll_failures.get(device_uuid, 0) + 1
@@ -376,7 +409,11 @@ class VoiceEngine:
                     continue
                 delay = self._failure_delay(failures, error)
                 if failures == 1 or failures % 10 == 0:
-                    detail = str(error) if error is not None else "未读到记录"
+                    detail = (
+                        type(error).__name__
+                        if error is not None
+                        else "未读到记录"
+                    )
                     _LOGGER.warning(
                         "[%s] 轮询失败（%s），%.1fs 后只重试这台（连续第 %d 次）",
                         spk.get("name"), detail, delay, failures,
@@ -429,8 +466,8 @@ class VoiceEngine:
                     self._remember(device_uuid, rid)
                     if self._is_stale(rec):
                         _LOGGER.info(
-                            "[%s] 忽略过期记录（可能是冷却期间的旧语音）：%s",
-                            spk.get("name"), str(rec.get("query") or "")[:80],
+                            "[%s] 忽略过期记录（可能是冷却期间的旧语音）",
+                            spk.get("name"),
                         )
                         continue
                     self._schedule(self._handle(spk, rec))
@@ -446,7 +483,12 @@ class VoiceEngine:
         self.notify()
 
         lat = time.time() - (rec.get("time", 0) / 1000.0 if rec.get("time") else time.time())
-        _LOGGER.debug("[%s] 收到：%s (lag=%.2fs)", spk.get("name"), text, lat)
+        _LOGGER.debug(
+            "[%s] 收到语音指令（%d 字，lag=%.2fs）",
+            spk.get("name"),
+            len(text),
+            lat,
+        )
 
         mode = normalize_mode(self.mode)
         silent = mode == MODE_SILENT
@@ -455,12 +497,12 @@ class VoiceEngine:
             # 选择性接管：先确认这句话点名了 HA 里真实存在的实体，再问 HA。
             # 在拿到有效回答之前完全不碰音箱；HA 没理解时，原生回答自然继续。
             if not self.matcher.prefilter(text):
-                _LOGGER.debug("[%s] 不接管（未点名 HA 实体）：%s", mode, text)
+                _LOGGER.debug("[%s] 不接管（未点名 HA 实体）", mode)
                 return
             speech, response_type = await self._ask_home_assistant(text)
             if not speech:
                 _LOGGER.debug(
-                    "[%s] HA 未给出有效回复，不打断小爱原生回答：%s", mode, text
+                    "[%s] HA 未给出有效回复，不打断小爱原生回答", mode
                 )
                 return
             # HA 已给出可朗读的回复。此时才开始接管：串行停播后再播 HA 的回复。
@@ -483,7 +525,7 @@ class VoiceEngine:
             if not silent:
                 await self._say(target, speech, preempt=preempt)
             else:
-                _LOGGER.debug("[silent] HA 已处理（不回话）：%s", text)
+                _LOGGER.debug("[silent] HA 已处理（不回话）")
             if response_type == "action_done":
                 self.counters["acted"] += 1
             self._schedule(self.speaker.after(target, gen))
@@ -507,7 +549,12 @@ class VoiceEngine:
     async def _say(self, spk: dict, text: str, *, preempt=None) -> None:
         if not text:
             return
-        ok = await self.speaker.say(spk, text, preempt=preempt)
+        try:
+            ok = await self.speaker.say(spk, text, preempt=preempt)
+        except XiaoaiAuthError as err:
+            # MIoT 刷新失败或轮询之外的 MiNA 401 都走同一条恢复入口。
+            self._stop_for_auth_failure(err)
+            return
         if ok:
             self.counters["spoke"] += 1
             self.notify()
@@ -530,7 +577,7 @@ class VoiceEngine:
                 timeout=8.0,
             )
         except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
-            _LOGGER.warning("HA 意图调用失败：%s", err)
+            _LOGGER.warning("HA 意图调用失败（%s）", type(err).__name__)
             return "", ""
         response = result.response
         response_type = getattr(response.response_type, "value", response.response_type)
@@ -539,11 +586,9 @@ class VoiceEngine:
         speech = ((response.speech or {}).get("plain") or {}).get("speech") or ""
         speech = speech.strip()
         if response_type == "error":
-            _LOGGER.debug("HA 未能识别 %s：%s", text, speech)
+            _LOGGER.debug("HA 未能识别这条语音指令")
             return "", response_type
         if speech:
-            _LOGGER.debug(
-                "HA 意图结果 %s -> %s", response.response_type, speech
-            )
+            _LOGGER.debug("HA 意图结果 %s", response.response_type)
             return speech, response_type
         return "", response_type

@@ -17,6 +17,14 @@
         "description": "The QR code may have expired or the network connection may have been interrupted. You can generate a new code and try again.",
         "submit": "Generate a new QR code"
       },
+      "reauth_confirm": {
+        "title": "Xiaoai Voice Bridge · Sign in again",
+        "description": "The Xiaomi sign-in for this account has expired. Sign in to the same Xiaomi account again to refresh its credentials. Your speaker selection and settings are kept.",
+        "menu_options": {
+          "qr": "Sign in again with QR code (recommended)",
+          "password": "Sign in again with account and password"
+        }
+      },
       "password": {
         "title": "Xiaoai Voice Bridge · Account and password sign-in",
         "description": "Enter your Xiaomi account (phone number, email address, or Xiaomi ID) and password. Your password is used only for this sign-in and is not saved.",
@@ -56,6 +64,8 @@
       "speaker_list_failed": "Failed to retrieve the speaker list. Please try again later.",
       "no_speaker": "This Xiaomi account has no available Xiaoai speakers.",
       "already_configured": "This Xiaomi account has already been added. Each Xiaomi account is a separate entry; go back to the account list and select the existing account instead of adding it again.",
+      "reauth_successful": "Sign-in credentials were updated.",
+      "reauth_account_mismatch": "The Xiaomi account you signed in with does not match the entry being updated. The existing configuration was not changed.",
       "unknown": "An unknown error occurred. Please add the integration again."
     }
   },

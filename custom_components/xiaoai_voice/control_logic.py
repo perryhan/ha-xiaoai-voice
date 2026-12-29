@@ -203,7 +203,7 @@ async def async_test_speaker(runtime: Any, value: object) -> dict[str, Any]:
     try:
         ok = bool(await engine.speaker.say(speaker, test_phrase(label)))
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("给 %s 发试音失败：%s", label, err)
+        _LOGGER.warning("给 %s 发试音失败（%s）", label, type(err).__name__)
     if not ok:
         return {
             "ok": False,

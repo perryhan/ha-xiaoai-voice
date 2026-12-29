@@ -13,7 +13,7 @@ import time
 from homeassistant.core import HomeAssistant
 
 from .const import AFTER_WATCH_SEC, DURING_WATCH_SEC, KILL_VARIANTS, REPLY_GUARD_SEC, TOKEN_REFRESH_AGE  # noqa: F401
-from .xiaomi.api import MinaClient, MiotClient
+from .xiaomi.api import MinaClient, MiotClient, XiaoaiAuthError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,7 +126,11 @@ class Speaker:
                         timeout=8.0,
                     )
                     ok = _miot_play_succeeded(result)
-                    _LOGGER.debug("MIoT PlayText %s -> %s", spk.get("name"), result)
+                    _LOGGER.debug(
+                        "MIoT PlayText %s 外层 code=%s",
+                        spk.get("name"),
+                        result.get("code") if isinstance(result, dict) else None,
+                    )
                     if not ok:
                         detail = result.get("result") if isinstance(result, dict) else None
                         _LOGGER.warning(
@@ -135,8 +139,12 @@ class Speaker:
                             result.get("code") if isinstance(result, dict) else None,
                             detail.get("code") if isinstance(detail, dict) else None,
                         )
+                except XiaoaiAuthError:
+                    # 刷新登录本身失败时，回退 TTS 会掩盖“需要重新登录”。
+                    # 交给引擎统一停轮询并发起 reauth，而不是继续重试。
+                    raise
                 except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
-                    _LOGGER.warning("MIoT 发声失败：%s", err)
+                    _LOGGER.warning("MIoT 发声失败（%s）", type(err).__name__)
             if not ok:
                 # 只有改走 UBUS TTS 时才需要先收束抢占，避免迟到的 stop 把兜底
                 # 发声也一起切掉。正常的 MIoT 路径已经先开始播放了。
@@ -150,9 +158,11 @@ class Speaker:
                 try:
                     result = await asyncio.wait_for(self.mina.speak(spk["uuid"], text), timeout=8.0)
                     ok = (result.get("data") or {}).get("code") == 0
-                    _LOGGER.debug("ubus TTS 兜底 %s -> %s", spk.get("name"), result)
+                    _LOGGER.debug("ubus TTS 兜底 %s 已受理=%s", spk.get("name"), ok)
+                except XiaoaiAuthError:
+                    raise
                 except (asyncio.TimeoutError, Exception) as err:  # noqa: BLE001
-                    _LOGGER.warning("ubus 发声失败：%s", err)
+                    _LOGGER.warning("ubus 发声失败（%s）", type(err).__name__)
             return ok
 
     @staticmethod
@@ -162,7 +172,7 @@ class Speaker:
             return
         err = task.exception()
         if err is not None:
-            _LOGGER.debug("首轮掐断任务异常：%s；回话不受影响", err)
+            _LOGGER.debug("首轮掐断任务异常（%s）；回话不受影响", type(err).__name__)
 
     # ---------------------------------------------------------------- 看门狗
     def new_generation(self) -> int:

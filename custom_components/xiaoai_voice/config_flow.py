@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 
 import aiohttp
@@ -21,7 +20,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -59,11 +58,10 @@ from .const import (
     speaker_uuid_for_id,
 )
 from .xiaomi import api
+from . import qr
 
 _LOGGER = logging.getLogger(__name__)
 
-QR_FILE = "xiaoai_voice_qr.png"
-QR_PATH = f"/local/{QR_FILE}"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 
@@ -80,14 +78,6 @@ def _base_url(hass) -> str:
         return ""
 
 
-def _write_qr(png: bytes, path: str) -> None:
-    """把小米接口返回的官方二维码 PNG 原样落盘。"""
-    tmp = f"{path}.tmp"
-    with open(tmp, "wb") as fp:
-        fp.write(png)
-    os.replace(tmp, path)
-
-
 class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """扫一次码就完成添加。"""
 
@@ -101,6 +91,42 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._qr_md = ""
         self._qr_base = ""
         self._username = ""
+        # 每个配置项/每个登录流程单独持有一个 HA 管理的 aiohttp session；
+        # async_create_clientsession 会创建独立 cookie jar，结束或移除流程时
+        # 必须用 detach() 释放 HA 的清理钩子；不要 close 共享 connector。
+        self._session: aiohttp.ClientSession | None = None
+        self._reauth_entry = None
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = async_create_clientsession(
+                self.hass,
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+            )
+        return self._session
+
+    def _detach_session(self) -> None:
+        session = self._session
+        self._session = None
+        if session is not None:
+            session.detach()
+
+    @staticmethod
+    def _consume_task(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    @callback
+    def async_remove(self) -> None:
+        """流程关闭/取消/完成后清理二维码并 detach 条目 session。"""
+        qr.clear_flow_qr(self.flow_id)
+        task = self._task
+        self._task = None
+        self._login = None
+        self._who = {}
+        if task is not None and not task.done():
+            task.cancel()
+        self._detach_session()
 
     # ---------- 第一步：已有账号先列账号，新账号再登录 ----------
     async def async_step_user(self, user_input=None) -> FlowResult:
@@ -190,16 +216,20 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._who = {}
         self._error = None
         self._qr_md = ""
-        session = async_get_clientsession(self.hass)
-        self._login = api.QRLogin(session)
         try:
-            data = await self._login.request()
-            await self._publish_qr(self._login.qr_bytes, data.get("qr", ""))
+            qr.async_ensure_qr_view(self.hass)
+            session = self._ensure_session()
+            self._login = api.QRLogin(session)
+            await self._login.request()
+            await self._publish_qr(self._login.qr_bytes)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.error("申请/保存二维码失败: %s", err)
+            _LOGGER.warning("申请/保存二维码失败（%s）", type(err).__name__)
+            qr.clear_flow_qr(self.flow_id)
             self._login = None
+            self._detach_session()
             return self.async_abort(reason="qr_request_failed")
         self._task = self.hass.async_create_task(self._wait_scan())
+        self._task.add_done_callback(self._consume_task)
         return await self.async_step_scan()
 
     async def _wait_scan(self) -> None:
@@ -217,18 +247,15 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "device_id": api._rand_device_id(),
         }
 
-    async def _publish_qr(self, png: bytes, _url: str = "") -> None:
-        """把官方二维码 PNG 放到 /config/www，并把 markdown 图片串留给对话框。"""
-        www = self.hass.config.path("www")
-        await self.hass.async_add_executor_job(os.makedirs, www, 0o755, True)
-        path = os.path.join(www, QR_FILE)
-        stamp = int(self.hass.loop.time())
+    async def _publish_qr(self, png: bytes) -> None:
+        """保存官方二维码 PNG 到内存，并把签名 markdown 图片串留给对话框。"""
         base = _base_url(self.hass)
         if not base:
             raise RuntimeError("Home Assistant 没有可用的内部/外部地址，无法显示二维码")
         self._qr_base = base
-        await self.hass.async_add_executor_job(_write_qr, png, path)
-        self._qr_md = f"![二维码]({base}{QR_PATH}?t={stamp})"
+        qr.remember_flow_qr(self.flow_id, png)
+        signed_path = qr.async_signed_qr_url(self.hass, self.flow_id)
+        self._qr_md = f"![二维码]({base}{signed_path})"
 
     def _progress(self) -> FlowResult:
         return self.async_show_progress(
@@ -248,16 +275,18 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         err = self._task.exception()
         if err is not None:
-            _LOGGER.warning("扫码未完成: %s", err)
+            _LOGGER.warning("扫码未完成（%s）", type(err).__name__)
+            qr.clear_flow_qr(self.flow_id)
             self._task = None
             self._login = None
             self._who = {}
             self._error = "qr_timeout"
+            self._detach_session()
             # 当前处于 progress 步骤，只能转到 progress/progress_done，不能直接给表单
             return self.async_show_progress_done(next_step_id="retry")
 
         # 换 token
-        session = async_get_clientsession(self.hass)
+        session = self._ensure_session()
         device_id = self._who.get("device_id") or api._rand_device_id()
         direct = None
         try:
@@ -285,11 +314,13 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     sid="micoapi",
                 )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.error("换取 token 失败: %s", err)
+            _LOGGER.warning("换取 token 失败（%s）", type(err).__name__)
+            qr.clear_flow_qr(self.flow_id)
             self._task = None
             self._login = None
             self._who = {}
             self._error = "token_failed"
+            self._detach_session()
             return self.async_show_progress_done(next_step_id="retry")
 
         self._who.update(tokens)
@@ -338,82 +369,114 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._error = "missing_credentials"
             return self._password_form()
         self._error = None
+        session = self._ensure_session()
         try:
-            async with aiohttp.ClientSession(
-                cookie_jar=aiohttp.CookieJar(unsafe=True)
-            ) as session:
-                creds = await api.password_login(
-                    session, username=username, password=password
-                )
-                tokens = await api.service_token(
-                    session,
-                    user_id=creds["user_id"],
-                    pass_token=creds["pass_token"],
-                    device_id=creds["device_id"],
-                    sid="micoapi",
-                )
+            creds = await api.password_login(
+                session, username=username, password=password
+            )
+            tokens = await api.service_token(
+                session,
+                user_id=creds["user_id"],
+                pass_token=creds["pass_token"],
+                device_id=creds["device_id"],
+                sid="micoapi",
+            )
         except api.PasswordLoginError as err:
-            _LOGGER.warning("账号密码登录失败: %s (code=%s)", err.reason, err.code)
+            _LOGGER.warning("账号密码登录失败（code=%s）", err.code)
             self._error = err.reason
+            self._detach_session()
             return self._password_form()
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("账号密码登录换取凭证失败: %s", type(err).__name__)
             self._error = "login_failed"
+            self._detach_session()
             return self._password_form()
         self._who = {**creds, **tokens}
         self._who["device_id"] = creds["device_id"]
         return await self.async_step_finish()
 
+    # ---------- 重新认证：只更新触发 reauth 的条目，不重复添加账号 ----------
+    async def async_step_reauth(self, entry_data=None) -> FlowResult:
+        getter = getattr(self, "_get_reauth_entry", None)
+        if getter is not None:
+            self._reauth_entry = getter()
+        else:  # 兼容较旧 HA：reauth context 里带 entry_id
+            entry_id = str(self.context.get("entry_id") or "")
+            self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
+        self._who = {}
+        self._error = None
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None) -> FlowResult:
+        return self.async_show_menu(
+            step_id="reauth_confirm",
+            menu_options=["qr", "password"],
+        )
+
     # ---------- 自动完成：接管账号下所有小爱音箱 ----------
     async def async_step_finish(self, user_input=None) -> FlowResult:
-        now = time.time()
-        user_id = str(self._who["user_id"])
-        # 一个配置条目 = 一个小米账号。同账号不重复添加；不同账号可各自新增。
-        await self.async_set_unique_id(user_id)
-        self._abort_if_unique_id_configured()
-        # 兼容早期可能没有写入 unique_id 的条目，仍按已保存的账号 ID 去重。
-        if any(
-            str(existing.data.get(CONF_USER_ID) or "") == user_id
-            for existing in self._async_current_entries()
-        ):
-            return self.async_abort(reason="already_configured")
-        session = async_get_clientsession(self.hass)
-        mini = api.MiniSession(
-            session,
-            user_id=user_id,
-            pass_token=self._who["pass_token"],
-            device_id=self._who["device_id"],
-            ssecurity=self._who["ssecurity"],
-            mina_token=self._who["service_token"],
-            # 这个 token 是刚刚换到的，时间戳必须一并保存；写成 0 会让
-            # 首次加载立刻判成过期并重新 serviceLogin。
-            mina_saved=now,
-            miot_token="",
-            miot_saved=0,
-        )
         try:
-            raw = await api.MinaClient(mini).device_list()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.error("拉取设备列表失败: %s", err)
-            return self.async_abort(reason="speaker_list_failed")
-        devices = [d for d in raw if d.get("deviceID") and d.get("hardware")]
-        if not devices:
-            return self.async_abort(reason="no_speaker")
+            now = time.time()
+            user_id = str(self._who["user_id"])
+            reauth_entry = self._reauth_entry
+            if reauth_entry is None:
+                # 一个配置条目 = 一个小米账号。同账号不重复添加；不同账号可各自新增。
+                await self.async_set_unique_id(user_id)
+                self._abort_if_unique_id_configured()
+                # 兼容早期可能没有写入 unique_id 的条目，仍按已保存的账号 ID 去重。
+                if any(
+                    str(existing.data.get(CONF_USER_ID) or "") == user_id
+                    for existing in self._async_current_entries()
+                ):
+                    return self.async_abort(reason="already_configured")
+            else:
+                # 一些旧条目没有写入 unique_id，但 data 里仍有原来的账号 ID；
+                # 两处身份都要核对，避免把别的账号凭据写进原条目。
+                if any(
+                    str(saved_id) != user_id
+                    for saved_id in (
+                        reauth_entry.unique_id,
+                        reauth_entry.data.get(CONF_USER_ID),
+                    )
+                    if saved_id
+                ):
+                    return self.async_abort(reason="reauth_account_mismatch")
 
-        miot_map = await self._match_miot(mini, devices)
-        speakers = [
-            {
-                "uuid": d["deviceID"],
-                "hw": d.get("hardware", ""),
-                "name": d.get("name", d["deviceID"]),
-                "miot": miot_map.get(d["deviceID"], ""),
-            }
-            for d in devices
-        ]
-        now = time.time()
-        return self.async_create_entry(
-            title=f"小爱语音桥 · {user_id}",
-            data={
+            session = self._ensure_session()
+            mini = api.MiniSession(
+                session,
+                user_id=user_id,
+                pass_token=self._who["pass_token"],
+                device_id=self._who["device_id"],
+                ssecurity=self._who["ssecurity"],
+                mina_token=self._who["service_token"],
+                # 这个 token 是刚刚换到的，时间戳必须一并保存；写成 0 会让
+                # 首次加载立刻判成过期并重新 serviceLogin。
+                mina_saved=now,
+                miot_token="",
+                miot_saved=0,
+            )
+            try:
+                raw = await api.MinaClient(mini).device_list()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("拉取设备列表失败（%s）", type(err).__name__)
+                return self.async_abort(reason="speaker_list_failed")
+            devices = [d for d in raw if d.get("deviceID") and d.get("hardware")]
+            if not devices:
+                return self.async_abort(reason="no_speaker")
+
+            miot_map = await self._match_miot(mini, devices)
+            speakers = [
+                {
+                    "uuid": d["deviceID"],
+                    "hw": d.get("hardware", ""),
+                    "name": d.get("name", d["deviceID"]),
+                    "miot": miot_map.get(d["deviceID"], ""),
+                }
+                for d in devices
+            ]
+            now = time.time()
+            data = {
                 CONF_USER_ID: user_id,
                 CONF_PASS_TOKEN: self._who["pass_token"],
                 CONF_DEVICE_ID: self._who["device_id"],
@@ -424,14 +487,31 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_MIOT_TOKEN: mini.miot_token,
                 CONF_MIOT_SAVED: mini.miot_saved if mini.miot_token else 0,
                 CONF_SPEAKERS: speakers,
-            },
-            options={
-                CONF_MODE: MODE_SELECT,
-                CONF_INTERVAL: DEFAULT_INTERVAL,
-                CONF_REPLY_DID: speakers[0]["uuid"],
-                CONF_RECEIVE_UUIDS: [s["uuid"] for s in speakers],
-            },
-        )
+            }
+            if reauth_entry is None:
+                return self.async_create_entry(
+                    title=f"小爱语音桥 · {user_id}",
+                    data=data,
+                    options={
+                        CONF_MODE: MODE_SELECT,
+                        CONF_INTERVAL: DEFAULT_INTERVAL,
+                        CONF_REPLY_DID: speakers[0]["uuid"],
+                        CONF_RECEIVE_UUIDS: [s["uuid"] for s in speakers],
+                    },
+                )
+
+            changed = self.hass.config_entries.async_update_entry(
+                reauth_entry,
+                data={**reauth_entry.data, **data},
+            )
+            # 更新监听器存在时，update_entry 已调度重载；否则（或凭据未变）
+            # 显式安排一次重载，避免 reauth 成功后仍使用旧 session。
+            if not changed or not reauth_entry.update_listeners:
+                self.hass.config_entries.async_schedule_reload(reauth_entry.entry_id)
+            return self.async_abort(reason="reauth_successful")
+        finally:
+            qr.clear_flow_qr(self.flow_id)
+            self._detach_session()
 
     async def _match_miot(self, mini, devices: list[dict]) -> dict[str, str]:
         """把 MiNA 音箱映射到米家的数字 did。
@@ -446,7 +526,10 @@ class XiaoaiVoiceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         try:
             raw = await api.MiotClient(mini).device_list()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("拉取米家设备列表失败，保留已按 miotDID 配好的映射: %s", err)
+            _LOGGER.warning(
+                "拉取米家设备列表失败（%s），保留已按 miotDID 配好的映射",
+                type(err).__name__,
+            )
             return mapping
         mapping = map_miot_devices(devices, raw)
         return mapping
